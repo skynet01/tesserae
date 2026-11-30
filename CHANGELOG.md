@@ -6,6 +6,8 @@ All notable changes to Tesserae are recorded here. Format loosely follows
 
 ## [Unreleased]
 
+- Reduce photo-rendering memory use and bound preview queues and Gallery caches.
+
 - Documentation: Add HOWTO for an embedded transit-board
 
 ### Added
