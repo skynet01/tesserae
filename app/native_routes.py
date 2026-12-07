@@ -376,7 +376,11 @@ def panels(device: Device) -> list[dict[str, str]]:
                 continue
             if not _PANEL_ID.fullmatch(row["id"]):
                 continue
-            out.append({"id": row["id"], "name": str(row.get("name") or _PANEL_NAME)})
+            kept = {"id": row["id"], "name": str(row.get("name") or _PANEL_NAME)}
+            # A panel that is on more than one screen: see "several screens".
+            if isinstance(row.get("link"), str) and _PANEL_ID.fullmatch(row["link"]):
+                kept["link"] = row["link"]
+            out.append(kept)
         return out
     # From before there were several: the one scene, if there ever was one.
     if state.get("enabled") is True or _panel_file(device, _FIRST_PANEL).exists():
@@ -469,6 +473,121 @@ def delete_panel(device: Device, panel_id: str) -> bool:
         doc["enabled"] = False
     _write_state(device, doc)
     return True
+
+
+# -- a panel on several screens ----------------------------------------------
+#
+# A control panel is kept with a screen, but it need not stay on the one it
+# was made for. Putting it on another screen gives that screen a panel of its
+# own with the same scene, and the two carry the same link: a save or a new
+# name on one reaches every screen that has it. Which panel a screen draws,
+# its timetable and the values the server holds stay each screen's own.
+
+
+def _instances() -> list[Device]:
+    registry: DeviceRegistry | None = current_app.config.get("DEVICE_REGISTRY")
+    return [d for d in (registry.all() if registry is not None else []) if d.kind_of is not None]
+
+
+def _link(device: Device, panel_id: str) -> str | None:
+    return next((p.get("link") for p in panels(device) if p["id"] == panel_id), None)
+
+
+def linked_panels(device: Device, panel_id: str) -> list[tuple[Device, str]]:
+    """The other screens this panel is on, each with the panel's id there."""
+    link = _link(device, panel_id)
+    if not link:
+        return []
+    out = []
+    for other in _instances():
+        if other.id == device.id:
+            continue
+        there = next((p["id"] for p in panels(other) if p.get("link") == link), None)
+        if there is not None:
+            out.append((other, there))
+    return out
+
+
+def _carry_assets(src: Device, dst: Device, doc: dict[str, Any]) -> None:
+    """Copy the uploaded pictures a scene names from one screen's to another's."""
+    import shutil
+
+    folder = assets_dir(src)
+    if src.id == dst.id or not folder.is_dir():
+        return
+    text = json.dumps(doc)
+    for held in folder.iterdir():
+        if held.name in text and not (assets_dir(dst) / held.name).exists():
+            assets_dir(dst).mkdir(parents=True, exist_ok=True)
+            with contextlib.suppress(OSError):
+                shutil.copyfile(held, assets_dir(dst) / held.name)
+
+
+def put_on_screen(device: Device, panel_id: str, other: Device) -> str:
+    """Put a screen's panel on another screen too. The panel's id there."""
+    for there, its_id in linked_panels(device, panel_id):
+        if there.id == other.id:
+            return its_id
+    listed = panels(device)
+    row = next(p for p in listed if p["id"] == panel_id)
+    if "link" not in row:
+        row["link"] = secrets.token_hex(6)
+        _write_panels(device, listed, active_panel(device))
+    doc = load_scene(device, panel_id)
+    new_id = add_panel(other, row["name"])
+    theirs = panels(other)
+    for p in theirs:
+        if p["id"] == new_id:
+            p["link"] = row["link"]
+    _write_panels(other, theirs, active_panel(other))
+    save_scene(other, doc, new_id)
+    _carry_assets(device, other, doc)
+    return new_id
+
+
+def save_linked(device: Device, doc: dict[str, Any], panel_id: str) -> list[Device]:
+    """Save a scene on every other screen its panel is on. The screens that
+    draw it, which are the ones to tell."""
+    drawing = []
+    for other, its_id in linked_panels(device, panel_id):
+        save_scene(other, doc, its_id)
+        _carry_assets(device, other, doc)
+        if active_panel(other) == its_id:
+            drawing.append(other)
+    return drawing
+
+
+def screens_of(device: Device, panel_id: str) -> list[dict[str, Any]]:
+    """Every screen a control panel can be on, for the editor's list: whether
+    this panel is on it, whether it is what the screen draws, and where its
+    editor is there."""
+    there = {other.id: its_id for other, its_id in linked_panels(device, panel_id)}
+    rows = []
+    for other in _instances():
+        here = other.id == device.id
+        its_id = panel_id if here else there.get(other.id)
+        if its_id is None and not can_draw(other):
+            continue
+        w, h, _kind = _glass(other)
+        rows.append(
+            {
+                "id": other.id,
+                "name": other.display_name,
+                "here": here,
+                "on": its_id is not None,
+                "shown": its_id is not None and panel_shown(other, its_id),
+                "w": w,
+                "h": h,
+                "url": url_for("native_admin.editor", device_id=other.id, panel=its_id)
+                if its_id is not None
+                else None,
+                "show_url": url_for("native_admin.panel_show", device_id=other.id, panel_id=its_id)
+                if its_id is not None
+                else None,
+            }
+        )
+    rows.sort(key=lambda r: (not r["here"], str(r["name"]).lower()))
+    return rows
 
 
 def panel_shown(device: Device, panel_id: str) -> bool:
@@ -1326,21 +1445,47 @@ def resolve_values(app: Flask, device: Device, scene: dict[str, Any]) -> dict[st
     return values
 
 
-def picture(app: Flask, device: Device, key: str, w: int, h: int, inks: int) -> bytes | None:
+def _shown_live(node: Any, key: str) -> bool:
+    """True when a scene shows the picture under `key` as a live one."""
+    if isinstance(node, dict):
+        if node.get("type") == "image" and node.get("bind") == key:
+            live = node.get("live")
+            if live is True or (isinstance(live, int | float) and live > 0):
+                return True
+        return any(_shown_live(child, key) for child in node.values())
+    if isinstance(node, list):
+        return any(_shown_live(child, key) for child in node)
+    return False
+
+
+def picture(
+    app: Flask, device: Device, key: str, w: int, h: int, inks: int, *, jpeg: bool = False
+) -> bytes | None:
     """The picture a scene's key names, for a glass of `inks` (0 for a lit
     one). Kept until the key's word changes, so a device and the editor's
-    preview asking for the same picture share one render."""
-    source = (device_scene(device).get("sources") or {}).get(key)
+    preview asking for the same picture share one render. `jpeg`: a lit screen
+    that decodes JPEG gets one, and a camera it shows live gets the camera's
+    newest frame every time it asks (app/native_live.py)."""
+    scene = device_scene(device)
+    source = (scene.get("sources") or {}).get(key)
     if not isinstance(source, dict) or "picture" not in source:
         return None
+    jpeg = jpeg and inks not in native_pictures.PAPER_INKS
+    camera = native_pictures.live_camera(source) if jpeg else None
+    if camera and _shown_live(scene.get("pages"), key):
+        frame = native_pictures.live_jpeg(app, camera, w, h, asker=f"{device.id}:{key}")
+        if frame is not None:
+            return frame
     word = native_pictures.picture_word(app, source)
     if word is None:
         return None
-    name = f"picture:{device.id}:{key}:{w}x{h}:{inks}:{word}"
+    name = f"picture:{device.id}:{key}:{w}x{h}:{inks}{':jpeg' if jpeg else ''}:{word}"
     made: bytes | None = _hub(app).cached(
         name,
         3600.0,
-        lambda: native_pictures.picture_bytes(app, source, w, h, inks, assets_dir(device)),
+        lambda: native_pictures.picture_bytes(
+            app, source, w, h, inks, assets_dir(device), jpeg=jpeg
+        ),
     )
     return made
 
@@ -1541,23 +1686,24 @@ def get_events(device_id: str) -> Response:
 
 def _picture_response(device: Device, key: str) -> Response:
     """`?w=&h=&inks=`: the size the picture is drawn at, and the inks of the
-    glass (4, 2, or 0 for a lit one). The body is the raw pixels."""
+    glass (4, 2, or 0 for a lit one). The body is the raw pixels; a lit screen
+    that asks with `fmt=jpeg` gets a JPEG, said by the content type."""
     try:
         w, h = int(request.args["w"]), int(request.args["h"])
         inks = int(request.args.get("inks", 0))
     except (KeyError, ValueError):
         return jsonify({"ok": False, "error": "w and h are needed"}), 400  # type: ignore[return-value]
     app_obj: Flask = current_app._get_current_object()  # type: ignore[attr-defined]
+    inks = inks if inks in native_pictures.PAPER_INKS else 0
+    jpeg = inks == 0 and request.args.get("fmt") == "jpeg"
     try:
-        body = picture(
-            app_obj, device, key, w, h, inks if inks in native_pictures.PAPER_INKS else 0
-        )
+        body = picture(app_obj, device, key, w, h, inks, jpeg=jpeg)
     except Exception:
         current_app.logger.info("native: picture %s for %s failed", key, device.id, exc_info=True)
         body = None
     if body is None:
         return jsonify({"ok": False, "error": "there is no such picture"}), 404  # type: ignore[return-value]
-    resp = Response(body, mimetype="application/octet-stream")
+    resp = Response(body, mimetype="image/jpeg" if jpeg else "application/octet-stream")
     resp.headers["Cache-Control"] = "no-store"
     return resp
 
@@ -1610,10 +1756,15 @@ def _instance(device_id: str) -> Device:
     return device
 
 
+# Panels that print the six inks of Spectra 6 (the seven-colour ones print
+# those six and an orange the renderer does not use).
+_SIX_INK_GAMUTS = ("waveshare_e6", "spectra_6", "inky_7colour")
+
+
 def _glass(device: Device) -> tuple[int, int, int]:
     """The preview's glass: width, height, and the renderer's kind of glass
-    (0 lit, 1 four greys, 2 black and white). A native screen lies down, so
-    the longer side is its width."""
+    (0 lit, 1 four greys, 2 black and white, 3 six-colour paper). A native
+    screen lies down, so the longer side is its width."""
     from app.panel import device_panel
 
     panel = device_panel(device)
@@ -1621,7 +1772,15 @@ def _glass(device: Device) -> tuple[int, int, int]:
     w = int(panel.w if panel is not None else block.get("w") or 800)
     h = int(panel.h if panel is not None else block.get("h") or 480)
     gamut = str(block.get("gamut") or getattr(panel, "gamut", "") or "")
-    kind = 1 if "gray" in gamut or "grey" in gamut else 2 if gamut in ("bw", "mono", "bw_1") else 0
+    kind = (
+        1
+        if "gray" in gamut or "grey" in gamut
+        else 2
+        if gamut in ("bw", "mono", "bw_1")
+        else 3
+        if gamut in _SIX_INK_GAMUTS
+        else 0
+    )
     return max(w, h), min(w, h), kind
 
 
@@ -1668,6 +1827,7 @@ def editor(device_id: str) -> str:
         device_name=device.display_name,
         panel_id=panel_id,
         panel_name=names.get(panel_id, _PANEL_NAME),
+        also_on=len(linked_panels(device, panel_id)),
         back_url=url_for("pages.index"),
         # No page saved yet: the editor starts one in the app's own light or dark.
         fresh=not _scene_path(device, panel_id).exists(),
@@ -1708,6 +1868,8 @@ def panel_rename(device_id: str, panel_id: str) -> Response:
     if not rename_panel(device, panel_id, body.get("name")):
         return jsonify({"ok": False, "error": "no such panel, or no name"}), 400  # type: ignore[return-value]
     name = next(p["name"] for p in panels(device) if p["id"] == panel_id)
+    for other, its_id in linked_panels(device, panel_id):
+        rename_panel(other, its_id, name)
     return _answer(device, panel_id, {"ok": True, "name": name})
 
 
@@ -1773,6 +1935,42 @@ def panel_delete(device_id: str, panel_id: str) -> Response:
     return _answer(device, None, {"ok": True})
 
 
+@bp_admin.get("/<device_id>/screens.json")
+def editor_screens(device_id: str) -> Response:
+    """The screens this panel can be on, and the ones it is on."""
+    device = _instance(device_id)
+    return jsonify({"ok": True, "screens": screens_of(device, _asked_panel(device))})
+
+
+@bp_admin.post("/<device_id>/screens.json")
+def editor_set_screen(device_id: str) -> Response:
+    """Put this panel on another screen (``{"screen": id, "on": true}``) or
+    take it off one. It cannot be taken off the screen it is being edited on:
+    that is deleting it, which the Dashboards list does."""
+    device = _instance(device_id)
+    panel_id = _asked_panel(device)
+    body = request.get_json(silent=True) or {}
+    registry: DeviceRegistry | None = current_app.config.get("DEVICE_REGISTRY")
+    other = registry.get(str(body.get("screen") or "")) if registry is not None else None
+    if other is None or other.kind_of is None or other.id == device.id:
+        return jsonify({"ok": False, "error": "no such screen"}), 404  # type: ignore[return-value]
+    there = {o.id: its_id for o, its_id in linked_panels(device, panel_id)}
+    if body.get("on"):
+        if other.id not in there and not can_draw(other):
+            return jsonify({"ok": False, "error": "that screen cannot draw a control panel"}), 400  # type: ignore[return-value]
+        # A panel never saved is still the starting page: keep it, so there is
+        # a panel here to share.
+        if not has_panel(device, panel_id) or not _scene_path(device, panel_id).exists():
+            save_scene(device, load_scene(device, panel_id), panel_id)
+        put_on_screen(device, panel_id, other)
+    elif other.id in there:
+        was_shown = active_panel(other) == there[other.id]
+        delete_panel(other, there[other.id])
+        if was_shown:
+            _hub().publish(other.id, "scene", {})
+    return jsonify({"ok": True, "screens": screens_of(device, panel_id)})
+
+
 @bp_admin.get("/<device_id>/thumb.png")
 def panel_thumb_png(device_id: str) -> Response:
     """A panel's picture for the Dashboards list."""
@@ -1812,6 +2010,8 @@ def editor_save(device_id: str) -> Response:
     # Only the panel the screen draws goes to the screen.
     if active_panel(device) == panel_id:
         hub.publish(device.id, "scene", {})
+    for other in save_linked(device, doc, panel_id):
+        hub.publish(other.id, "scene", {})
     return jsonify(
         {
             "ok": True,
@@ -2074,7 +2274,7 @@ try {
   for (const [k, v] of Object.entries(job.values)) tn._tnw_set(str(k), str(JSON.stringify(v)));
   if (job.page) tn._tnw_show_page(job.page);
   const step = (ms) => { for (let t = 0; t < ms; t += 16) tn._tnw_step(16); };
-  const inks = [0, 4, 2][job.kind];
+  const inks = [0, 4, 2, 0][job.kind];
   for (let round = 0; round < 3; round++) {
     step(400);
     const asks = [];
