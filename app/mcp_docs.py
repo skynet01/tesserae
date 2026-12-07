@@ -781,10 +781,9 @@ Don't thread base_rev while streaming (the rev changes every append).""",
 Remove ONE element from a canvas by id. Returns the compact ack.""",
     "patch_canvas": """\
 Change document-level fields (any of name, w, h, theme, style, font, bg,
-bg_image, bg_fit, sleep_interval_s) without touching the elements.
-"sleep_interval_s" is how often a panel showing this dashboard wakes to fetch a
-new frame, in seconds (1..604800), or null to leave the device's own interval in
-charge; the server clamps it to what the device kind accepts. Use
+bg_image, bg_fit) without touching the elements.
+How often a display wakes is set on the display, not here: a
+"sleep_interval_s" in the patch is ignored. Use
 update_element / set_canvas for elements. Returns the ack.""",
     "arrange": """\
 Compute "count" aligned child boxes inside "box" ({x,y,w,h}) for a
@@ -942,9 +941,13 @@ this after wiring inter-page navigation to offer the user a deck.""",
     "create_deck": """\
 Create or replace a deck. 'deck' is a full object: {id, name,
 device_ids, pages:[{page_id, refresh_interval_minutes? (per-page
-override of the deck default; 0 = warm only on first visit), links:
+override of the deck default; 0 = warm only on first visit),
+render_on_request? (with 0: never warmed, rendered when a press asks
+for the page), links:
 [{target_page_id, and exactly one of button:"left"/"right"/... OR
-zone:{x,y,w,h in 0..1}}]}], entry_page_id?, refresh_interval_minutes?}.
+zone:{x,y,w,h in 0..1}}]}], entry_page_id?, refresh_interval_minutes?,
+render_on_request? (with refresh_interval_minutes 0: nothing is
+rendered ahead, each page is rendered when a press asks for it)}.
 Link targets must be pages in the deck. Prefer suggest_decks() to build
 one from existing page links. Omitting links entirely is also fine: the
 server derives the graph from the pages' page:<id> tap/swipe links, and
@@ -975,13 +978,39 @@ this before get_native_scene / set_native_scene: it lists the layout nodes, the 
 card is composed from, the whole cards, and how values, Home Assistant sources and
 actions are named.""",
     "get_native_scene": """\
-Read a device's native scene. Returns {scene, enabled, firmware}: "enabled" says whether
-the screen is set to draw it, "firmware" what the screen's firmware last said of itself
-(native: false means it cannot draw one). 404 when native screens are turned off on this
+Read a device's native scene. Returns {scene, enabled, firmware, panel, panels, shown}:
+"enabled" says whether the screen is set to draw it, "firmware" what the screen's firmware
+last said of itself (native: false means it cannot draw one). A screen can have several
+control panels, each a scene with a name: "panels" lists them ({id, name}), "shown" is the
+id of the one the screen draws, "panel" the one this scene is. Pass "panel" (an id) to read
+another; without it you get the one shown. 404 when native screens are turned off on this
 server.""",
     "set_native_scene": """\
 Save a device's native scene (the whole document; see native_scene_guide) and send it to
 the screen at once if it is connected. Start from get_native_scene and keep the keys you
 did not mean to change. A custom layout is composed here from parts (text, icon, key,
-bar, space in rows, cols and cards): it needs no firmware or server release.""",
+bar, space in rows, cols and cards): it needs no firmware or server release.
+
+The screen only draws a native scene while the device is set to; until then it keeps
+showing its dashboards. Pass enabled=True to set it (the result's "enabled" says how it
+stands), and say so to the operator: the device changes over at its next check-in, and
+enabled=False sends it back to dashboards. An open Native screen editor follows each
+save, so the operator watches the page come together.
+
+A screen can have several control panels. Without "panel" the scene is saved as the one
+the screen draws. "panel" (an id from get_native_scene) saves over that one; "new_panel"
+(a name) makes another and saves the scene as it, which is how to add a panel without
+replacing the operator's. Only the panel the screen draws is sent to the screen:
+enabled=True also makes the saved panel that one.""",
+    "render_native_preview": """\
+A picture of a native scene exactly as the device would draw it: the same renderer,
+the values its sources say right now, its pictures. This is the feedback loop for a
+native page: set or draft a scene, render_native_preview, LOOK at it, fix what is off
+(clipped text, overlaps, weak contrast, a blank where an icon name was wrong), and
+render again. Do this after every meaningful change; do not hand a page over unseen.
+
+Pass "scene" to see a draft before saving it (nothing is saved or sent to the screen);
+leave it out for the saved scene. "page" is the page's index. "glass" overrides the
+device's own: "lcd" (lit, colour), "ink4" (four greys), "ink2" (black and white), so a
+page can be checked for another kind of screen.""",
 }

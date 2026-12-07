@@ -16,6 +16,26 @@ main [CHANGELOG](../../CHANGELOG.md) for the server side of each change.
 
 ## [Unreleased]
 
+### Added
+
+- `get_native_scene`, `set_native_scene` and `render_native_preview` take `panel`, the id of one of a screen's control panels, and `set_native_scene` takes `new_panel`, a name, to add one beside the others. Needs Tesserae 0.518.0.
+
+### Changed
+
+- `patch_canvas`: the embedded description no longer offers `sleep_interval_s`. How often a display wakes is set on the display, not on a dashboard. A server from this change on accepts the key and ignores it, so an older bridge keeps working, and no longer returns it from `get_canvas` or `list_pages`.
+
+## [0.22.0]
+
+### Added
+
+- `render_native_preview`: a picture of a native scene as the device would draw it, for the saved scene or for a draft, on the device's own kind of screen or another. The see-and-fix loop `render_preview` gives a dashboard, for a native page.
+
+## [0.21.0]
+
+### Added
+
+- `set_native_scene` takes `enabled`: an agent that builds a native page can set the device to draw it, where before the screen kept showing its dashboards until someone ticked the box in the editor.
+
 ## [0.20.0]
 
 ### Added

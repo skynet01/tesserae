@@ -26,7 +26,7 @@ import urllib.parse
 import urllib.request
 from typing import Any
 
-__version__ = "0.20.0"
+__version__ = "0.22.0"
 
 _BASE = os.environ.get("TESSERAE_URL", "http://127.0.0.1:8765").rstrip("/")
 _TOKEN = os.environ.get("TESSERAE_MCP_TOKEN", "").strip()
@@ -1007,10 +1007,9 @@ def build_server() -> Any:
 
     def patch_canvas(page_id: str, patch: dict[str, Any], base_rev: str = "") -> Any:
         """Change document-level fields (any of name, w, h, theme, style, font, bg,
-        bg_image, bg_fit, sleep_interval_s) without touching the elements.
-        "sleep_interval_s" is how often a panel showing this dashboard wakes to fetch a
-        new frame, in seconds (1..604800), or null to leave the device's own interval in
-        charge; the server clamps it to what the device kind accepts. Use
+        bg_image, bg_fit) without touching the elements.
+        How often a display wakes is set on the display, not here: a
+        "sleep_interval_s" in the patch is ignored. Use
         update_element / set_canvas for elements. Returns the ack."""
         return _json("PATCH", f"/pages/{page_id}/canvas{_rev_suffix(base_rev)}", patch)
 
@@ -1211,22 +1210,86 @@ def build_server() -> Any:
         and how values, Home Assistant sources and actions are named."""
         return _json("GET", "/native/guide")
 
-    def get_native_scene(device_id: str) -> Any:
-        """Read a device's native scene. Returns {scene, enabled, firmware}:
-        "enabled" says whether the screen is set to draw it, "firmware" what the
-        screen's firmware last said of itself (native: false means it cannot draw
-        one). 404 when native screens are turned off on this server."""
-        return _json("GET", f"/native/{urllib.parse.quote(device_id, safe='')}/scene")
+    def get_native_scene(device_id: str, panel: str = "") -> Any:
+        """Read a device's native scene. Returns {scene, enabled, firmware, panel,
+        panels, shown}: "enabled" says whether the screen is set to draw it,
+        "firmware" what the screen's firmware last said of itself (native: false
+        means it cannot draw one). A screen can have several control panels, each a
+        scene with a name: "panels" lists them ({id, name}), "shown" is the id of
+        the one the screen draws, and "panel" the one this scene is. Pass "panel"
+        (an id) to read another; without it you get the one shown. 404 when native
+        screens are turned off on this server."""
+        path = f"/native/{urllib.parse.quote(device_id, safe='')}/scene"
+        if panel:
+            path += "?panel=" + urllib.parse.quote(panel, safe="")
+        return _json("GET", path)
 
-    def set_native_scene(device_id: str, scene: dict[str, Any]) -> Any:
+    def set_native_scene(
+        device_id: str,
+        scene: dict[str, Any],
+        enabled: bool | None = None,
+        panel: str = "",
+        new_panel: str = "",
+    ) -> Any:
         """Save a device's native scene (the whole document; see native_scene_guide)
         and send it to the screen at once if it is connected. Start from
         get_native_scene and keep the keys you did not mean to change. A custom
         layout is composed here from parts (text, icon, key, bar, space in rows,
-        cols and cards): it needs no firmware or server release."""
-        return _json(
-            "PUT", f"/native/{urllib.parse.quote(device_id, safe='')}/scene", {"scene": scene}
+        cols and cards): it needs no firmware or server release.
+
+        The screen only draws a native scene while the device is set to; until
+        then it keeps showing its dashboards. Pass enabled=True to set it (the
+        result's "enabled" says how it stands); the device changes over at its
+        next check-in. enabled=False sends it back to dashboards.
+
+        A screen can have several control panels. Without "panel" the scene is
+        saved as the one the screen draws. "panel" (an id from get_native_scene)
+        saves over that one; "new_panel" (a name) makes another and saves the
+        scene as it. Only the panel the screen draws is sent to the screen:
+        enabled=True also makes the saved panel that one. The result names the
+        panel saved ("panel") and the one shown ("shown")."""
+        body: dict[str, Any] = {"scene": scene}
+        if enabled is not None:
+            body["enabled"] = enabled
+        if new_panel:
+            body["new_panel"] = new_panel
+        elif panel:
+            body["panel"] = panel
+        return _json("PUT", f"/native/{urllib.parse.quote(device_id, safe='')}/scene", body)
+
+    def render_native_preview(
+        device_id: str,
+        scene: dict[str, Any] | None = None,
+        page: int = 0,
+        glass: str = "",
+        panel: str = "",
+    ) -> Any:
+        """A picture of a native scene exactly as the device would draw it: the same renderer,
+        the values its sources say right now, its pictures. This is the feedback loop for a
+        native page: set or draft a scene, render_native_preview, LOOK at it, fix what is off
+        (clipped text, overlaps, weak contrast, a blank where an icon name was wrong), and
+        render again. Do this after every meaningful change; do not hand a page over unseen.
+
+        Pass "scene" to see a draft before saving it (nothing is saved or sent to the screen);
+        leave it out for the saved scene ("panel", an id, picks which of the screen's control
+        panels; without it the one the screen draws). "page" is the page's index. "glass" overrides the
+        device's own: "lcd" (lit, colour), "ink4" (four greys), "ink2" (black and white), so a
+        page can be checked for another kind of screen."""
+        body: dict[str, Any] = {"page": page}
+        if scene is not None:
+            body["scene"] = scene
+        if glass:
+            body["glass"] = glass
+        if panel:
+            body["panel"] = panel
+        status, raw, ctype = _request(
+            "POST", f"/native/{urllib.parse.quote(device_id, safe='')}/preview.png", body
         )
+        if status >= 400 or not ctype.startswith("image/"):
+            raise RuntimeError(
+                f"preview failed (HTTP {status}): {raw.decode('utf-8', 'replace')[:300]}"
+            )
+        return Image(data=raw, format="png")
 
     def create_deck(deck: dict[str, Any]) -> Any:
         """Create or replace a deck. 'deck' is a full object: {id, name,
@@ -1299,6 +1362,7 @@ def build_server() -> Any:
         native_scene_guide,
         get_native_scene,
         set_native_scene,
+        render_native_preview,
     ):
         # The server's copy wins when it has one, so a description fix reaches an
         # installed bridge the same way an instructions fix already does; this

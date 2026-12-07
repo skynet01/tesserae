@@ -386,6 +386,10 @@ page and on Settings → Devices, and chooses **Allow re-pair**. The next
 its id, its pages and its history. The claim closes again on the
 device's next authenticated request.
 
+The owner can also choose **Dismiss**, which drops the request and
+changes nothing else: the claim stays closed and the token is the same.
+A device that keeps asking is shown again on its next `/discover`.
+
 A device that has not yet used its token (a lost `/discover` response,
 say) can ask again as often as it needs to.
 
@@ -1089,6 +1093,11 @@ get the latest. Returns `404` if no frame has rendered yet.
 > [Frame-cache collections](frame-cache.md) lets decks and offline photo
 > albums share one content-addressed cache. The deck-cache capability
 > and endpoints below stay unchanged for compatibility.
+>
+> `GET /collection` can answer `503` with `Retry-After` while an album's
+> frames are still being rendered; see
+> [Still rendering](frame-cache.md#still-rendering-503). Treating it as a
+> failed fetch and asking again on the next wake is correct.
 
 Decks are linked, pre-rendered pages in Settings → Decks. Normally,
 the server handles a button or touch event and serves the target frame
@@ -1204,6 +1213,21 @@ The server handles every event it receives.
 `ttl_s` expiry on the page currently displayed does not force a network
 wake by itself; scheduled wakes handle refresh. It only disqualifies a
 cached frame from being served for a navigation.
+
+### Decks rendered on request
+
+A lineup can set **Ready for button presses** to **when requested**, for
+all of its dashboards or for one. The server then renders nothing ahead
+of time and renders a page when a button or touch event asks for it, so
+every such navigation has to reach the server. A deck with any such page
+is not offered for caching: `/status` carries no `deck` block and `GET
+/api/v1/device/<id>/deck` answers `204`. Handle it as any `204`: drop
+local nav state, send the event, fetch `/frame`.
+
+A device that synced the deck before the setting changed and still
+reports `deck_page_id` gets a `deck` block on that `/status` response,
+so its next manifest fetch meets the `204`. Nothing here changes the
+wire format.
 
 ## Overlay specs (hybrid render mode)
 
@@ -1585,11 +1609,27 @@ Two sections of the scene are for the server and ignored by the device:
   is open. A source can also be a to-do list (`{"todo": "todo.shopping"}`,
   items as `{text, id, done}`), a calendar (`{"calendar": "calendar.family",
   "days": 2}`, events as `{text, detail, icon}`), a daily forecast
-  (`{"forecast": "weather.home"}`, days as `{day, condition, high}`), or a
+  (`{"forecast": "weather.home"}`, days as `{day, condition, high}`), an
+  entity's history for a graph (`{"history": "sensor.power", "hours": 24,
+  "points": 48}`, evenly spaced numbers, oldest first, read every five
+  minutes), a Tesserae widget's own data (`{"widget": "<key>", "options":
+  {...}, "field": "current.temp", "every": 300}`: `field` is a path into what
+  the widget fetches, `"hourly[].temp"` plucks a list, and `"rows": {"text":
+  ..., "detail": ...}` turns a list of things into rows), a public web API
+  that answers JSON without a key (`{"json": "https://...", "field": "a.b",
+  "every": 600}`, with `"count": true` for how many items a list has), a
+  palette sampled from an entity's picture (`{"palette":
+  {"ha": "media_player.kitchen"}}`, an object of `"#RRGGBB"` colours: `page`,
+  `card`, `card_down`, `accent`, `accent2`, `on_accent`, `text`, `muted`,
+  `line`, `glow`), or a
   picture: `{"picture": {"ha": "media_player.kitchen"}}` for an entity's
   picture (a cover, a camera's still), `{"picture": {"page": "<dashboard
   id>"}}` for a Tesserae dashboard and `{"picture": {"widget": "<widget
-  id>", "options": {...}}}` for one widget, each rendered by the server at
+  id>", "options": {...}}}` for one widget, `{"picture": {"widget":
+  "<key>", "field": "items[0].thumb"}}` for a picture whose web address is
+  in a widget's data and `{"picture": {"url": "https://..."}}` for one on the
+  public web (both fetched through the server's guard against private
+  hosts), each made by the server at
   the size the device draws it. Optional `every` is how many seconds a
   rendered picture or a camera's still is good for.
 - `actions` maps an action id to what it does:
@@ -1842,25 +1882,31 @@ next poll forward. It cannot wake a sleeping device.
 - The interval is chosen in this order:
 
     1. Always-on polling interval, for a device that never sleeps.
-    2. `sleep_interval_s` on the displayed dashboard.
-    3. Device-instance setting.
-    4. Kind-schema default.
-    5. 60 s.
+    2. Device-instance setting.
+    3. Kind-schema default.
+    4. 60 s.
 
-    A dashboard can therefore sleep longer for slow-changing content.
-    A daily agenda on a five-minute panel would otherwise wake about
-    288 times a day and receive 287 `304`s.
+    The interval belongs to the device. The dashboard on its glass has
+    no say in it. Earlier versions let a dashboard carry its own
+    `sleep_interval_s`, which took the second place in this list
+    while that dashboard was displayed. It was retired because one
+    dashboard can be on several devices, each with its own interval and
+    limits. A client never saw the field itself, only its effect on
+    `next_poll_s`, so nothing changes on the wire.
 
-    Dashboard values are clamped to the kind's `min`/`max` and apply
-    only to sleeping devices. Set them in Dashboards → Wake or over MCP
-    (`PATCH /api/mcp/pages/<id>/canvas`).
+    A slow-changing dashboard is served by a long device interval:
+    lineup changes still bring the wake forward (below), so a daily
+    agenda on a panel set to sleep a day wakes once per change instead
+    of collecting `304`s.
 
 - The configured interval remains the ceiling. Manual Send, webhooks,
     Home Assistant events and data-change refreshes cannot be predicted.
     Sleeping longer would delay all of them.
 
-- Only `scheduled` and `conditional` predictions count.
-    An `estimated` time is an unanchored guess and does not cause a wake.
+- Every predicted lineup change counts, including one from a lineup
+    that sends just before the display wakes (smart sync).
+    Earlier versions skipped those, so such a lineup never brought
+    a poll forward and the device kept its configured interval.
 
 - Widgets can report changes the schedule cannot see, such as a
     meeting ending at 15:00, a dawn bin collection or a countdown ending.
@@ -1920,8 +1966,10 @@ of prediction. The scheduler then renders `smart_sync_lead_s`
 (default 10s) before the predicted wake. Publishing `sleep_until`
 is the fastest, most reliable way to earn trust.
 
-Smart sync improves frame freshness. It never wakes the device or
-sets `next_poll_s`; content predictions set that separately.
+Smart sync improves frame freshness. It does not set `next_poll_s`
+itself; the lineup's predicted changes do that (see above), and smart
+sync then aims its render at the wake they produce. A daily lineup
+fires at its time and is never held for a wake.
 
 ### Synchronized wake (wake alignment)
 

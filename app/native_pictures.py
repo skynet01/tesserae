@@ -24,13 +24,16 @@ their own rather than a state: a to-do list, a calendar and a forecast.
 
 from __future__ import annotations
 
+import colorsys
 import hashlib
 import io
 import json
+import threading
 import time
 import urllib.parse
 import urllib.request
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 from flask import Flask
@@ -91,17 +94,43 @@ def calendar_events(app: Flask, entity_id: str, days: int = 2) -> list[dict[str,
         if not isinstance(event, dict):
             continue
         start = event.get("start") or {}
+        end = event.get("end") or {}
         stamp = start.get("dateTime") or start.get("date") or ""
+        all_day = "dateTime" not in start
+        title = str(event.get("summary") or "")
         rows.append(
             {
-                "text": str(event.get("summary") or ""),
-                "detail": _when(stamp, all_day="dateTime" not in start),
+                "text": title,
+                "detail": _when(stamp, all_day=all_day),
                 "icon": "calendar",
+                # For a page of the scene's own drawing, and the one a tap on an event opens.
+                "title": title,
+                "start": "All day" if all_day else _clock(stamp),
+                "end": "" if all_day else _clock(end.get("dateTime") or ""),
+                "day": _day(stamp),
+                "where": str(event.get("location") or ""),
+                "notes": str(event.get("description") or "")[:400],
+                "all_day": all_day,
                 "_at": stamp,
             }
         )
     rows.sort(key=lambda r: r["_at"])
     return [{k: v for k, v in r.items() if k != "_at"} for r in rows[:8]]
+
+
+def _clock(stamp: str) -> str:
+    try:
+        return datetime.fromisoformat(stamp).strftime("%H:%M")
+    except ValueError:
+        return ""
+
+
+def _day(stamp: str) -> str:
+    try:
+        at = datetime.fromisoformat(stamp)
+    except ValueError:
+        return ""
+    return f"{_WEEKDAYS[at.weekday()]} {at.day} {at.strftime('%b')}"
 
 
 def _when(stamp: str, *, all_day: bool) -> str:
@@ -137,6 +166,39 @@ def forecast_days(app: Flask, entity_id: str) -> list[dict[str, Any]]:
     return rows
 
 
+def history_points(app: Flask, entity_id: str, hours: int = 24, points: int = 48) -> list[float]:
+    """An entity's recent history as evenly spaced numbers, oldest first, for
+    a graph: each point is the last reading at or before its moment, so a
+    sensor that reports rarely still draws a line and not a few dots."""
+    mod = _ha(app)
+    if mod is None:
+        return []
+    hours = max(1, min(24 * 14, int(hours)))
+    points = max(2, min(200, int(points)))
+    samples: list[tuple[float, float]] = []
+    for row in mod.history(entity_id, hours=hours) or []:
+        try:
+            at = datetime.fromisoformat(str(row.get("last_changed")).replace("Z", "+00:00"))
+            samples.append((at.timestamp(), float(row.get("state"))))
+        except (TypeError, ValueError):
+            continue  # "unavailable", "unknown", or a state that is not a number
+    if not samples:
+        return []
+    samples.sort()
+    end = time.time()
+    start = end - hours * 3600
+    out: list[float] = []
+    index = 0
+    last = samples[0][1]
+    for step in range(points):
+        moment = start + (end - start) * step / (points - 1)
+        while index < len(samples) and samples[index][0] <= moment:
+            last = samples[index][1]
+            index += 1
+        out.append(round(last, 2))
+    return out
+
+
 def tick_todo(app: Flask, entity_id: str, value: Any) -> str | None:
     """Tick a to-do item off, or back on. Returns why it could not, or None."""
     mod = _ha(app)
@@ -162,6 +224,218 @@ def tick_todo(app: Flask, entity_id: str, value: Any) -> str | None:
 # -- pictures ------------------------------------------------------------------
 
 
+# -- a widget's own data ---------------------------------------------------------
+
+
+def widget_probe(
+    app: Flask, key: str, options: dict[str, Any] | None
+) -> tuple[Any, str, str | None]:
+    """What a widget's fetch returns, as a dashboard would get it: (data,
+    "live" | "sample" | "error", why not live). A widget that has nothing
+    configured gives its demo sample, said to be one."""
+    from flask import has_request_context
+
+    from app.composer import _fetch_plugin_data, _location_configured, _resolved_options
+    from app.widget_samples import get_sample
+
+    opts_in = options if isinstance(options, dict) else {}
+
+    def fetch() -> Any:
+        opts = _resolved_options(key, opts_in)
+        return _fetch_plugin_data(key, opts, 600, 400, preview=False, cell_w=600, cell_h=400)
+
+    try:
+        # A stream's thread has no request; the composer's helpers expect one.
+        if has_request_context():
+            live = fetch()
+        else:
+            with app.test_request_context():
+                live = fetch()
+    except Exception as err:
+        live = {"error": f"{type(err).__name__}: {err}"}
+    if isinstance(live, dict) and not live.get("error"):
+        return live, "live", None
+    reason = (live.get("error") if isinstance(live, dict) else None) or "widget returned no data"
+    sample = get_sample(key) if not _location_configured(opts_in) else None
+    if isinstance(sample, dict):
+        return sample, "sample", str(reason)
+    return None, "error", str(reason)
+
+
+def json_from(url: str) -> Any:
+    """What a public web address answers, as JSON, through the guard every
+    outside fetch of the server's goes through. For an API that needs no
+    key: a repository's figures, a status page, a price."""
+    from app import net_guard
+
+    return net_guard.fetch_json(
+        url, timeout=12, headers={"Accept": "application/json", "User-Agent": "tesserae-native"}
+    )
+
+
+def field_of(data: Any, path: str) -> Any:
+    """One value out of a widget's data by its path: "current.temp", an index
+    "days[0].high", or a pluck through a list, "hourly[].temp", which gives the
+    list of that field. The same paths the canvas's data elements take."""
+    here: Any = data
+    for part in [p for p in path.split(".") if p]:
+        name, _, rest = part.partition("[")
+        if name:
+            if not isinstance(here, dict):
+                return None
+            here = here.get(name)
+        if not rest:
+            continue
+        index = rest.rstrip("]")
+        if not isinstance(here, list):
+            return None
+        if index == "":
+            remaining = path.split(part + ".", 1)[1] if (part + ".") in path else ""
+            return [field_of(item, remaining) for item in here] if remaining else here
+        try:
+            here = here[int(index)]
+        except (ValueError, IndexError):
+            return None
+    return here
+
+
+def widget_value(data: Any, source: dict[str, Any]) -> Any:
+    """A source's value out of a widget's data: its field, and for a list of
+    things, each as the row a list on the glass takes ("rows" says which of
+    its fields are the text, the detail and the icon)."""
+    value = field_of(data, str(source.get("field") or "")) if source.get("field") else data
+    if source.get("count"):  # how many, not which
+        return len(value) if isinstance(value, (list, dict)) else 0
+    rows = source.get("rows")
+    if isinstance(rows, dict) and isinstance(value, list):
+        out = []
+        for item in value[:12]:
+            if not isinstance(item, dict):
+                out.append({"text": str(item)})
+                continue
+            # A row is one line: a commit's message is its first.
+            row = {
+                name: str(field_of(item, str(path)) or "").split("\n", 1)[0]
+                for name, path in rows.items()
+                if path
+            }
+            out.append(row)
+        return out
+    if isinstance(value, list):
+        return value[:200]
+    return value
+
+
+def _hls(c: tuple[int, int, int]) -> tuple[float, float, float]:
+    return colorsys.rgb_to_hls(c[0] / 255, c[1] / 255, c[2] / 255)
+
+
+def _rgb(h: float, lightness: float, s: float) -> tuple[int, int, int]:
+    r, g, b = colorsys.hls_to_rgb(h, max(0.0, min(1.0, lightness)), max(0.0, min(1.0, s)))
+    return round(r * 255), round(g * 255), round(b * 255)
+
+
+def _luminance(c: tuple[int, int, int]) -> float:
+    def channel(v: int) -> float:
+        x = v / 255
+        return x / 12.92 if x <= 0.03928 else ((x + 0.055) / 1.055) ** 2.4
+
+    return 0.2126 * channel(c[0]) + 0.7152 * channel(c[1]) + 0.0722 * channel(c[2])
+
+
+def _contrast(a: tuple[int, int, int], b: tuple[int, int, int]) -> float:
+    hi, lo = sorted((_luminance(a), _luminance(b)), reverse=True)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+def palette_of(png: bytes) -> dict[str, str]:
+    """A readable dark theme from a picture, a cover as a rule.
+
+    The ground takes the hue the picture has most of, and only as much colour
+    as the picture has: a black and white cover gets a near-neutral page. The
+    accent is the most vivid hue that stands apart from the ground, even when
+    it is a small detail, no more saturated than it was, and lightened until
+    it reads on a card. A picture with no vivid colour gets its own light tone
+    as the accent rather than an invented bright one."""
+    from PIL import Image
+
+    img: Any = Image.open(io.BytesIO(png)).convert("RGB").resize((128, 128))
+    px: list[tuple[int, int, int]] = [img.getpixel((x, y)) for y in range(128) for x in range(128)]
+    n = len(px)
+
+    def chroma(c: tuple[int, int, int]) -> float:
+        return (max(c) - min(c)) / 255
+
+    def gap(a: float, b: float) -> float:
+        d = abs(a - b)
+        return min(d, 1 - d)
+
+    chromas = sorted(chroma(c) for c in px)
+    mean_chroma = sum(chromas) / n
+    peak = chromas[int(n * 0.996)]
+    hues = [0.0] * 24
+    for c in px:
+        hues[int(_hls(c)[0] * 24) % 24] += chroma(c)
+    ground_hue = (max(range(24), key=hues.__getitem__) + 0.5) / 24
+    mono = peak < 0.2
+    ground_sat = 0.05 if mono else min(0.42, mean_chroma * 1.7 + 0.06)
+    page, card = _rgb(ground_hue, 0.08, ground_sat), _rgb(ground_hue, 0.145, ground_sat * 0.9)
+
+    floor = max(0.16, peak * 0.55)
+    by_hue: list[list[tuple[int, int, int]]] = [[] for _ in range(36)]
+    for c in px:
+        if chroma(c) > floor and 0.2 < _hls(c)[1] < 0.85:
+            by_hue[int(_hls(c)[0] * 36) % 36].append(c)
+
+    def score(b: int) -> float:
+        group = by_hue[b]
+        if len(group) < n * 0.0015:
+            return 0.0
+        strength = sum(chroma(c) ** 2 for c in group) / len(group)
+        return float(
+            (len(group) / n) ** 0.35 * strength * (0.45 + 2.2 * gap((b + 0.5) / 36, ground_hue))
+        )
+
+    best = max(range(36), key=score)
+    if not mono and score(best) > 0:
+        accent_hue = (best + 0.5) / 36
+        sats = sorted(_hls(c)[2] for c in by_hue[best])
+        accent_sat, accent_light = min(1.0, max(0.42, sats[len(sats) // 2] * 1.05)), 0.62
+    else:
+        lightest = max(px[:: max(1, n // 400)], key=lambda c: _hls(c)[1])
+        accent_hue, _, own = _hls(lightest)
+        accent_sat, accent_light = min(0.32, own), 0.86
+    accent = _rgb(accent_hue, accent_light, accent_sat)
+    while _contrast(accent, card) < 3.4 and _hls(accent)[1] < 0.95:
+        accent = _rgb(accent_hue, _hls(accent)[1] + 0.03, accent_sat)
+    dark = (20, 16, 24)
+    on_accent = (
+        dark if _contrast(accent, dark) >= _contrast(accent, (255, 255, 255)) else (255, 255, 255)
+    )
+
+    def hexa(c: tuple[int, int, int]) -> str:
+        return f"#{c[0]:02X}{c[1]:02X}{c[2]:02X}"
+
+    return {
+        "page": hexa(page),
+        "card": hexa(card),
+        "card_down": hexa(_rgb(ground_hue, 0.19, ground_sat * 0.9)),
+        "accent": hexa(accent),
+        "accent2": hexa(_rgb((accent_hue + 0.035) % 1, _hls(accent)[1] - 0.07, accent_sat)),
+        "on_accent": hexa(on_accent),
+        "text": "#FAF6F0",
+        "muted": hexa(_rgb(ground_hue, 0.70, min(0.14, ground_sat))),
+        "line": hexa(_rgb(ground_hue, 0.24, ground_sat * 0.8)),
+        "glow": hexa(_rgb(accent_hue, 0.5, min(0.7, accent_sat))),
+    }
+
+
+def cover_palette(app: Flask, entity_id: str) -> dict[str, str] | None:
+    """The palette of an entity's picture, or None when it has none."""
+    png = _fetch_ha_picture(app, entity_id)
+    return palette_of(png) if png else None
+
+
 def picture_word(app: Flask, source: dict[str, Any]) -> str | None:
     """The word a device is sent for a picture: it changes when the picture
     should be asked for again. None when there is no picture to have."""
@@ -169,6 +443,14 @@ def picture_word(app: Flask, source: dict[str, Any]) -> str | None:
     every = max(5, int(source.get("every") or _DEFAULT_EVERY_S))
     tick = f"t{int(time.time() // every)}"
     entity = of.get("ha")
+    if of.get("file"):
+        # A picture that was uploaded: another one when it, or how it is shown, is another.
+        mark = json.dumps([of.get("file"), of.get("over"), of.get("tint")])
+        return "f" + hashlib.sha256(mark.encode()).hexdigest()[:10]
+    if of.get("url") or (of.get("widget") and of.get("field")):
+        # A picture on the web: another one when its address is another.
+        address = picture_address(app, of)
+        return "u" + hashlib.sha256(address.encode()).hexdigest()[:10] if address else None
     if not entity:
         return tick if of.get("page") or of.get("widget") else None
     if str(entity).startswith("camera."):
@@ -198,6 +480,55 @@ def _fetch_ha_picture(app: Flask, entity_id: str) -> bytes | None:
         return bytes(resp.read(8 * 1024 * 1024))
 
 
+# A widget's data, kept a few minutes: a picture's word is asked for every
+# couple of seconds while a stream is open, and must not fetch each time.
+_probe_lock = threading.Lock()
+_probe_kept: dict[str, tuple[float, Any]] = {}
+
+
+def _kept_widget_data(
+    app: Flask, key: str, options: dict[str, Any] | None, ttl_s: float = 300.0
+) -> Any:
+    name = f"{key}:{json.dumps(options or {}, sort_keys=True)}"
+    now = time.monotonic()
+    with _probe_lock:
+        hit = _probe_kept.get(name)
+        if hit is not None and hit[0] > now:
+            return hit[1]
+    data, state, _ = widget_probe(app, key, options)
+    if state == "error":
+        data = None
+    with _probe_lock:
+        _probe_kept[name] = (now + ttl_s, data)
+        while len(_probe_kept) > 100:
+            _probe_kept.pop(next(iter(_probe_kept)))
+    return data
+
+
+def picture_address(app: Flask, of: dict[str, Any]) -> str | None:
+    """The web address of a picture a source names: one given outright
+    ("url"), or one found in a widget's data ("widget" with a "field", a news
+    item's thumbnail, say). None when the source is of another kind, or the
+    widget has no address there now."""
+    if isinstance(of.get("url"), str):
+        return str(of["url"])
+    if of.get("widget") and of.get("field"):
+        options = of.get("options") if isinstance(of.get("options"), dict) else None
+        found = field_of(_kept_widget_data(app, str(of["widget"]), options), str(of["field"]))
+        if isinstance(found, str) and found.startswith(("http://", "https://")):
+            return found
+    return None
+
+
+def _fetch_address(url: str) -> bytes | None:
+    """A picture from the web, through the guard every outside fetch of the
+    server's goes through: no private or loopback hosts."""
+    from app import net_guard
+
+    raw, _ = net_guard.fetch_bytes(url, timeout=15, max_bytes=12 * 1024 * 1024)
+    return bytes(raw) if raw else None
+
+
 def _render(app: Flask, path: str, w: int, h: int) -> bytes:
     """Screenshot one of this server's own compose pages at exactly w x h."""
     from app.push import resolve_render_timezone_id
@@ -216,6 +547,11 @@ def _render(app: Flask, path: str, w: int, h: int) -> bytes:
 def _source_png(app: Flask, of: dict[str, Any], w: int, h: int) -> bytes | None:
     if of.get("ha"):
         return _fetch_ha_picture(app, str(of["ha"]))
+    address = picture_address(app, of)
+    if address:
+        return _fetch_address(address)
+    if of.get("url") or of.get("field"):
+        return None
     if of.get("page"):
         page = urllib.parse.quote(str(of["page"]))
         return _render(app, f"/compose/{page}?w={w}&h={h}", w, h)
@@ -228,6 +564,48 @@ def _source_png(app: Flask, of: dict[str, Any], w: int, h: int) -> bytes | None:
                 query[name] = str(of[name])
         return _render(app, "/_test/render?" + urllib.parse.urlencode(query), w, h)
     return None
+
+
+# The greys a paper glass may print a picture in. Anything else asks for a lit glass.
+PAPER_INKS = (2, 4, 16)
+
+
+def _hex(colour: Any, fallback: tuple[int, int, int]) -> tuple[int, int, int]:
+    text = str(colour or "").lstrip("#")
+    try:
+        return (
+            (int(text[0:2], 16), int(text[2:4], 16), int(text[4:6], 16))
+            if len(text) == 6
+            else fallback
+        )
+    except ValueError:
+        return fallback
+
+
+def placed(png: bytes, w: int, h: int, *, over: Any, tint: Any) -> bytes:
+    """An uploaded picture or logo made ready for its place: whole, not
+    cropped, in the middle of a ground of the colour it stands on (a glass has
+    no see-through, so the ground is painted in). With `tint` only its shape
+    is kept, filled with that colour: a black logo in a page's accent."""
+    from PIL import Image
+
+    img: Any = Image.open(io.BytesIO(png)).convert("RGBA")
+    img.thumbnail((w, h), Image.Resampling.LANCZOS)
+    if tint:
+        solid = Image.new("RGBA", img.size, (*_hex(tint, (255, 255, 255)), 255))
+        alpha = img.split()[-1]
+        if alpha.getextrema()[0] == 255:
+            # No see-through to go by: the dark of the picture is its shape.
+            from PIL import ImageOps
+
+            alpha = ImageOps.invert(img.convert("L"))
+        solid.putalpha(alpha)
+        img = solid
+    ground = Image.new("RGB", (w, h), _hex(over, (255, 255, 255)))
+    ground.paste(img, ((w - img.width) // 2, (h - img.height) // 2), img)
+    out = io.BytesIO()
+    ground.save(out, format="PNG")
+    return out.getvalue()
 
 
 def to_glass(png: bytes, w: int, h: int, inks: int, *, cover: bool) -> bytes:
@@ -248,8 +626,9 @@ def to_glass(png: bytes, w: int, h: int, inks: int, *, cover: bool) -> bytes:
     img = img.convert("RGB")
     if img.size != (w, h):
         img = ImageOps.fit(img, (w, h), Image.Resampling.LANCZOS) if cover else img.resize((w, h))
-    if inks in (2, 4):
-        levels = [0, 255] if inks == 2 else [0, 85, 170, 255]
+    if inks in PAPER_INKS:
+        # Two, four, or the sixteen even greys of a panel that prints them.
+        levels = [round(255 * i / (inks - 1)) for i in range(inks)]
         palette = Image.new("P", (1, 1))
         flat_palette: list[int] = []
         for level in levels:
@@ -268,13 +647,29 @@ def to_glass(png: bytes, w: int, h: int, inks: int, *, cover: bool) -> bytes:
     return bytes(out)
 
 
-def picture_bytes(app: Flask, source: dict[str, Any], w: int, h: int, inks: int) -> bytes | None:
-    """The picture a source names, for a glass. None when there is none."""
+def picture_bytes(
+    app: Flask, source: dict[str, Any], w: int, h: int, inks: int, files: Path | None = None
+) -> bytes | None:
+    """The picture a source names, for a glass. None when there is none.
+    `files` is where the device's uploaded pictures are kept."""
     w = max(_MIN_SIDE, min(_MAX_SIDE, w))
     h = max(_MIN_SIDE, min(_MAX_SIDE, h))
     of = source.get("picture") or {}
+    if of.get("file"):
+        name = Path(str(of["file"])).name  # a name, never a path
+        try:
+            raw = (files / name).read_bytes() if files is not None else None
+        except OSError:
+            raw = None
+        if not raw:
+            return None
+        # Paper is white under everything, whatever a lit page's colour is.
+        over = "#FFFFFF" if inks in PAPER_INKS else of.get("over")
+        tint = "#000000" if inks in PAPER_INKS and of.get("tint") else of.get("tint")
+        return to_glass(placed(raw, w, h, over=over, tint=tint), w, h, inks, cover=False)
     png = _source_png(app, of, w, h)
     if not png:
         return None
     # A photo fills its place; something Tesserae rendered is already the size.
-    return to_glass(png, w, h, inks, cover=bool(of.get("ha")))
+    photo = bool(of.get("ha") or of.get("url") or of.get("field"))
+    return to_glass(png, w, h, inks, cover=photo)

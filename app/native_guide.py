@@ -12,10 +12,15 @@ A tap answers at once. There is no HTML or CSS: you compose from the nodes below
 DOCUMENT
   {"scene": 0, "pages": [...], "data": {...}, "sources": {...}, "actions": {...},
    "orientation": "portrait"?, "look": "soft"|"os7", "theme": "dark"|"light", "palette": {...}?,
-   "scale": 1, "pad": 16}
+   "scale": 1, "pad": 16, "icons": "bold"|"regular"}
   A page: {"id", "title"?, "root": node, "detail": true?, "background": "<picture key>"?}
   Sizes are design pixels: one is a glass pixel on a glass 480 on its short side.
   A paper glass draws in four greys or black and white and ignores theme and palette.
+
+BATTERY
+  A sleeping screen wakes every 15 minutes to read new values (every minute if the scene has a
+  clock on it or the os7 look, whose menu bar shows the time), and at once on a tap. "wake_every": <seconds> on the document sets it: 60 for a
+  page that must stay current, 3600 for one that is only tapped. Each wake costs battery.
 
 LAYOUT NODES
   grid   cols, rows, gap, children. A child carries "at": [col, row] and "span": [cols, rows].
@@ -27,7 +32,15 @@ PARTS (lay these out yourself inside a card, a row or a col: any layout is a sce
   text   text | bind, style (caption label body strong title number hero), muted, align (left center right)
   icon   icon, size, muted
   key    icon, size, action; with bind + icon_on it shows icon_on while the value is on or "playing"
-  bar    bind, min, max, size; with action (+ step) it can be dragged and sends the number
+  bar    bind, min, max, size; with action (+ step) it can be dragged and sends the number.
+         With "of" it goes on by itself, for how far a record has played: bind is the seconds it stood at
+         when read, "of" a key holding the whole, "since" a key holding when it was read and "running" a
+         key that is on while it goes on. The screen counts the seconds in between (paper shows the last word):
+           sources {"pos": {"ha": "media_player.x", "attribute": "media_position"},
+                    "length": {"ha": "media_player.x", "attribute": "media_duration"},
+                    "pos_at": {"ha": "media_player.x", "attribute": "media_position_updated_at"},
+                    "playing": {"ha": "media_player.x", "on_state": "playing"}}
+           {"type": "bar", "bind": "pos", "of": "length", "since": "pos_at", "running": "playing"}
   space  takes the room that is left
 
 FREE DRAWING (a fully custom interface: a cassette player, a hi-fi, a console; nothing built in shows)
@@ -45,14 +58,102 @@ FREE DRAWING (a fully custom interface: a cassette player, a hi-fi, a console; n
   In a free box every child takes x, y, w, h: numbers are design pixels, "40%" a share of the box,
   "content" its own size; "anchor" (top-left top top-right left center right bottom-left bottom
   bottom-right) says what x and y are measured from. A landscape 800x480 glass is 800x480 design pixels.
+  ANY node takes "accent": "#RRGGBB": it and what is in it use that accent instead of the page's
+  (the document's own "accent" or its palette's). What is written on it is kept readable.
   ANY node takes: font (regular semibold display outfit pixel pixel-bold dot), font_size, letter_space,
   color; and "when": key / "unless": key (+ "is") to be there only while a value is on, or is not.
   "spin": {"bind": key, "period": ms, "origin": [x, y], "reverse": false} on a line or an arc turns it
   while the value is on (a tape reel is a round box with three lines that spin). Nothing moves on paper.
+  "turn" stands a node at an angle instead: {"bind": key, "min": 0, "max": 100, "from": -135, "to": 135}
+  (degrees, clockwise, added to how it is drawn) is a dial's needle; "wrap": true a compass. By the
+  clock: {"time": "hour" | "minute" | "second"} on a hand drawn pointing at twelve ("sweep": true and
+  the second hand glides). A line turns about "origin", an arc about its centre, anything else
+  (an icon, a box, a picture) about its middle. An analogue clock is three lines with "turn".
+  polygon   points [[x, y], ...] (up to 24), fill, fill_opa, border, border_width, down: {fill},
+            action, value, do: a pointer, a tab, a chevron. Filled flat.
+  A box also takes "cut": n or [top-left, top-right, bottom-right, bottom-left]: corners cut off
+  instead of rounded (filled flat, no shadow, children not clipped to the cut); "grad": "radial"
+  with "grad_at": [x%, y%] and "grad_size"; and "glow": colour (+ glow_size, glow_opa) for light around it.
   The whole cards, parts and pictures below can stand inside a box too. An image node or a page
   "background" shows server-rendered artwork (any HTML/CSS/SVG as a dashboard); lay boxes with actions over it.
   PAPER prints four inks only: #000000 #555555 #AAAAAA #FFFFFF (two on some). list_devices says which
   glass a device has. Design a paper page in those four, with no gradients; text smaller than 14 breaks up.
+
+LIVE STACK (tiles that are only there while they matter)
+  {"type": "stack", "children": [tile, tile, ...]} takes one place and shows ONE of its children:
+  the first whose "while": "<value key>" is on. A child with no "while" is always in the running,
+  so put the everyday tile (a clock, the weather) last. Nothing around the stack moves.
+    {"type": "stack", "span": [2, 1], "children": [
+      {"type": "media", ..., "while": "music_on"},
+      {"type": "gauge", "label": "Printing", ..., "while": "printing"},
+      {"type": "clock"}]}
+  The server says whether something is going on, with a source that answers true or false:
+    {"ha": "media_player.x", "on_states": ["playing", "paused"], "linger": 60}
+    {"ha": "climate.x", "off_states": ["off"]}        anything but these words
+    {"ha": "sensor.battery", "below": 20}            also "above"
+  "linger": seconds it stays true after it stops, so a pause does not take the tile away.
+  A sleeping paper screen learns of a change at its next wake, so a stack there can lag by "wake_every".
+  "settle": seconds a tile stays once shown (30 on paper, 0 lit), so paper does not print over and over.
+
+REST (a lit screen that dims when nobody is there)
+  "rest": {"after": 60, "level": 30, "off_after": 900, "wake": "<value key>",
+           "night": {"from": "22:00", "to": "07:00", "level": 5, "awake": 60}}       on the document
+  After "after" seconds untouched it goes to "level" percent, after "off_after" dark. At night the
+  night's own numbers stand in. A touch wakes it and does nothing else. While the value under "wake"
+  is on (a motion or presence sensor) it stays awake. Paper ignores this.
+
+KEYS (what the device's own buttons do; the Sticky and the E1003 have "left", "right", "refresh")
+  "keys": {"left": {"page": "home"}, "right": {"action": "<action id>"}, "refresh": false}
+  Each is one or more of "page" ("prev", "next", "home", a page id or number), "action" (an id in
+  "actions", sent like a button's; "value" is what it sends with it) and "do" (what it changes at
+  once, as on a node). false: the button does nothing. A button left out keeps what it always did:
+  left the page before, right the next. A long hold of refresh is the device's own (Bluetooth
+  setup) and cannot be given away.
+
+A SENT PICTURE (something sent to the screen from the Send page while it draws a control panel)
+  It is shown over the panel on the whole glass; the server adds it to the scene the device is
+  handed and takes it out again, so never write it yourself. A panel may say how it leaves:
+  "sent": {"for": <seconds, 0 = until it is closed, default 60>, "close": "tap" | "double" | "none"}
+  Keys beginning with "_sent" are the server's.
+
+ALERTS (shown over every page while a value is on; they wake a resting screen)
+  "alerts": [{"while": "<value key>", "is": <value>?, "kind": "banner" | "page", "icon", "title", "close": "tap" | "double" | "none",
+              "text" | "text_bind", "accent": "#RRGGBB", "for": seconds?, "action"?, "opens"?, "node"?}]
+  A doorbell, the washing done, a smoke alarm. A tap puts it away (and sends "action", turns to
+  "opens"); it returns when the value has been off and is on again. "node" draws it your own way.
+  Feed "while" with a source that answers true or false: {"ha": "binary_sensor.doorbell"} or
+  {"ha": "sensor.washer", "on_states": ["finished"], "linger": 600}.
+
+DONE ON THE GLASS (no round trip to the house)
+  "do" on any node is what a tap changes at once: a source selector, plus and minus, your own tabs.
+    {"set": key, "to": value} | {"set": key, "by": 1, "min": 0, "max": 10, "wrap": false}
+    {"set": key, "cycle": ["a", "b", "c"]} | {"set": key}            (on to off, off to on)
+  One, or a list. On a box or polygon with "action" and no "value", the action is sent WITH the new
+  value, so the house hears what the screen already shows. Use it instead of a server
+  {"set": ...} action whenever the value only matters to the screen. "do" works inside "hold" too.
+  "map" on a node looks what it says up from a value, instead of two nodes with when / unless:
+    {"type": "text", "map": {"bind": "door", "text": {"on": "LOCKED", "off": "OPEN"},
+                             "color": {"on": "accent", "off": "muted"}}}
+  "text" (a text), "icon" (an icon), "color" (text, icon, line, arc), "fill" (a box). A value is
+  looked up as written ("playing", "42", "true"), then as "on" / "off", then under "else".
+
+MORE PARTS
+  dial      bind, action, min, max, step, start (135), end (45), width, color, track, knob:
+            a ring with a knob to take round; sends the number where the finger lifts
+  graph     history (a key holding a list of numbers), history2 (a second series behind it),
+            kind ("line" | "bars"), range (true: its highest and lowest written beside it), unit, base
+  heatmap   bind (a list of numbers, or of lists: weeks of days), rows (7), gap, radius, color, empty:
+            a year of days as squares, each as dark as it was busy
+  stepper   bind, action, min, max, step, unit, size: a number with a large key either side
+  segments  bind, action, size, options: ["A", "B"] or [{"label", "value", "icon"}]: one in force
+  text      a bound number takes "precision", "prefix" and "unit"
+  each      bind (a list), item (a node), max (6), layout ("col" | "row"), gap, empty (a node):
+            the item node drawn once for every item of the list. Inside it "$" is the item:
+            "bind": "$.title", "fill": "@$.color", or "bind": "$" for a list of plain strings.
+            An item in a column needs "h", in a row "w".
+  A key may be a path into a value anywhere a key is taken: "picked.title", "events.2.text".
+  key       "label" puts a word under the icon; "hold": true needs a long press (a garage door)
+  The chart card takes kind, history2 and range too.
 
 WHOLE CARDS (fixed layout, each takes label and icon)
   value    bind, unit, precision, caption | caption_bind, history
@@ -63,15 +164,21 @@ WHOLE CARDS (fixed layout, each takes label and icon)
   slider   bind, unit, min, max, step, action
   climate  bind, target, unit, step, min, max, action
   media    bind, title, artist, art, action, action_next, action_previous
-  weather  bind, unit, condition, forecast
+  weather  bind, unit, condition, forecast, sky   ("sky": true draws the weather across the whole card, moving on a lit screen)
   actions  bind, caption_bind, keys: [{icon, action}]   up to five keys
   chips    bind, options | options_bind, action
   list     bind, max, action                       with action, rows can be ticked
   chart    bind, unit, history
   clock    hours ("24" | "12"), date, caption_bind
-  image    bind, frame                             bind names a picture key
+  image    bind, frame, every                      bind names a picture key; "every": seconds asks again (a camera)
+  print    bind (0..100), state, remaining (+ remaining_in: min|h|s), layer, layers, nozzle, bed, title, art
+           a print job on one card; leave out what the printer does not say
   button   action | page
   Any node may carry "opens": "<id of a page with detail: true>".
+  To open what was tapped: "put": "picked", "from": "$", "opens": "event" on the item of an
+  each copies the tapped item under "picked" and shows the page, which binds "picked.title" and
+  the rest; the page may carry "title_bind": "picked.title" and a "pad" of its own. A list card
+  takes "put" and "opens" too, for its rows. One detail page then serves every item.
   Icons are Phosphor names from the device's set, e.g. house lightbulb thermometer drop fan lock
   music-notes play pause skip-back skip-forward power sun moon cloud-sun calendar list-checks
   camera garage robot shield-check timer user arrow-up arrow-down plus minus check x.
@@ -84,15 +191,38 @@ VALUES
     {"ha": "light.x", "attribute": "brightness", "percent_of": 255}
     {"ha": "lock.x", "on_state": "locked"}      true while the state is that word
     {"todo": "todo.x"}  {"calendar": "calendar.x", "days": 2}  {"forecast": "weather.x"}
+    A calendar's items are {text, detail, icon, title, start, end, day, where, notes, all_day}.
+    {"history": "sensor.x", "hours": 24, "points": 48}   a list of numbers, oldest first, for a graph
+    {"widget": "<widget key>", "options": {...}, "field": "current.temp", "every": 300}
+        ANY Tesserae widget's own data, as a value: the same data a dashboard's data element binds.
+        Find the key with list_widgets, its options with get_widget_options, and the paths with
+        probe_widget_data(key, options) (it also says live | sample | error: never ship a sample).
+        "field" takes "a.b", "days[0].high", and a pluck "hourly[].temp" (a list of numbers, for a
+        graph). For a list component give the list's path and "rows": {"text": "title",
+        "detail": "time", "icon": ""} naming which field of each item is which.
+    {"json": "https://api.example.org/thing", "field": "a.b", "every": 600}
+        a public web API that answers JSON and needs no key, read by the same paths ("count": true
+        gives how many items a list has; "rows" as above). One fetch feeds every key on that address.
+        Mind the API's rate limit when choosing "every" (seconds, 60 at the least).
     {"picture": {"ha": "media_player.x" | "camera.x"}, "every": 30}
     {"picture": {"page": "<dashboard id>"}, "every": 300}     a Tesserae dashboard as a picture
     {"picture": {"widget": "<widget id>", "options": {...}}}  one Tesserae widget as a picture
+    {"picture": {"widget": "<key>", "options": {...}, "field": "items[0].thumb"}}
+        a picture whose web address is IN a widget's data (a story's thumbnail, the day's photograph)
+    {"picture": {"url": "https://..."}}                        a picture on the public web
+    {"picture": {"file": "<name>", "over": "#RRGGBB", "tint": "#RRGGBB"}}
+        a picture or logo uploaded in the editor: shown whole on "over" (the colour it stands on),
+        and with "tint" only its shape is kept, in that colour
+    {"ha": "light.x", "attribute": "rgb_color", "as": "color"}   the lamp's colour as "#RRGGBB":
+        give a tile "accent": "@<that key>" and it takes the colour of its light
 
 ACTIONS
   A node's action is an id in "actions":
     {"ha": "light.toggle", "on": "light.turn_on", "off": "light.turn_off", "entity_id": "light.x"}
     {"ha": "light.turn_on", "entity_id": "light.x", "value_key": "brightness_pct"}   the value sent goes in the call
     {"ha": "scene.turn_on", "entity_id": "scene.x", "data": {...}}
+    {"ha": "media_player.volume_set", "entity_id": "media_player.x", "value_key": "volume_level", "scale": 0.01}
+        "scale" multiplies a number before it is sent: a 0 to 100 slider for a call that wants 0 to 1
     {"todo": "todo.x"}                          ticks the item a list row names
     {"set": "<value key>", "to": <value>?}      sets a value the server holds
 
@@ -108,8 +238,45 @@ EXAMPLE: a music card with centred controls and a progress bar, from parts
       {"type": "key", "icon": "play", "icon_on": "pause", "bind": "playing", "size": 60, "action": "m.toggle"},
       {"type": "key", "icon": "skip-forward", "action": "m.next"}]}]}
 
+A HOLD
+  A tap is each component's own. ANY node may also carry "hold": {...}: what a finger that stays
+  on it does. It takes "action" (+ "value"), "put" + "from", "opens", done in that order, and the
+  tap that would follow is not sent: "hold": {"opens": "lamp"}. Add "mark": true for a small grip
+  at the node's foot, so it can be seen that there is more under it.
+  hue    bind, action, size, saturation: a strip of every hue with a knob. Bound to [hue, saturation]
+         (a light's hs_color attribute) it sends [hue, saturation]:
+           sources {"ha": "light.x", "attribute": "hs_color"}
+           actions {"ha": "light.turn_on", "entity_id": "light.x", "value_key": "hs_color"}
+         "kind": "warmth" + min, max (kelvin) runs warm to cool and sends a number, for
+         value_key "color_temp_kelvin". On PAPER use segments with named options instead:
+           {"type": "segments", "action": "...", "options": [{"label": "Red", "value": [0, 100]}, ...]}
+  HOLD PAGES, WORKED OUT FOR YOU: put "touches": "auto" on the document, and give a tile "id"
+  and "entity": "<entity_id>". On save the server gives each such tile "hold": {"opens": "<id>_more"}
+  and builds that detail page from what the entity can do: a lamp's brightness, colour and warmth
+  (named colours on paper), a blind's position, a thermostat's modes, a player's volume and source,
+  a sensor's day and week of history. It never replaces a hold you wrote, and "hold": false opts a
+  tile out. Keys and pages named "<id>_more..." are the server's: leave them be. The result of
+  set_native_scene names the tiles that were given a page ("hold_pages_made_for").
+
+COLOURS THAT ARE VALUES
+  Any colour may be "@key" or "@key.field": the colour held under that value key, followed as it
+  changes with a short fade on a lit screen. A bar takes "color" and "track" for this.
+    sources: {"cover": {"palette": {"ha": "media_player.x"}}}
+  gives a readable dark theme sampled from the entity's picture (an album's cover), as an object:
+  page, card, card_down, accent, accent2, on_accent, text, muted, line, glow. Use them as
+  "fill": "@cover.page", "color": "@cover.text", "fill": "@cover.accent" and so on, and the page
+  takes the colours of each record as it starts. "palette_bind": "cover" on the document also puts
+  that palette under the built-in cards. Give "data" a first palette so the page has colours
+  before the first one arrives. Paper ignores all of this.
+
 WORKFLOW
-  list_devices -> get_native_scene(device_id) -> edit -> set_native_scene(device_id, scene).
-  Saving sends the scene to a connected screen at once. A type the device's firmware does not
+  list_devices -> get_native_scene(device_id) -> edit -> render_native_preview(device_id, scene)
+  -> LOOK and fix -> set_native_scene(device_id, scene). Always look before you save.
+  set_native_scene(device_id, scene, enabled=True) also sets the device to draw it: without that it
+  keeps showing its dashboards (the result's "enabled" says how it stands). It changes over at its
+  next check-in. Saving sends the scene to a connected screen at once. A type the device's firmware does not
   know is left out, so the rest still draws. Keep get_native_scene's keys you did not mean to change.
+  A screen can have several control panels, each a scene with a name; one of them is the one it
+  draws. get_native_scene lists them ("panels", "shown"). Asked for a new panel, save it with
+  set_native_scene(device_id, scene, new_panel="Its name") so the ones already there are kept.
 """

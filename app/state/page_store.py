@@ -250,20 +250,15 @@ class Page(BaseModel):
     # a property of the page rather than a side effect of rotation
     # dwell (discussion #140).
     refresh_minutes: int = Field(default=0, ge=0, le=1440)
-    # Wake cadence ("Wake" in the UI, #144): how often a device showing this
-    # page should come back for a new frame, in seconds. None (default) leaves
-    # the device's own ``sleep_interval_s`` in charge, which is where this has
-    # always lived. The content is what knows: a daily agenda on a five-minute
-    # panel woke ~288 times a day to collect 287 304s (discussion #24).
-    #
-    # Distinct from ``refresh_minutes`` above, which is how often the server
-    # re-renders this page. That one is about the frame existing; this one is
-    # about the device coming to fetch it. A page that re-renders hourly and is
-    # polled daily shows yesterday's frame for most of the day.
-    #
-    # Bounds here are the widest any kind allows; the resolution in
-    # ``app.page_cadence`` clamps to the device kind's own min/max, since only
-    # the device knows what its firmware accepts.
+    # RETIRED (#629), kept only so stored data survives. From #144 a dashboard
+    # could say how often a display showing it should wake, in seconds, and
+    # that replaced the display's own interval. The interval is the display's
+    # alone now: nothing reads this to decide a wake and no form, API or
+    # import sets it. It stays on the model because a field the model does
+    # not know is dropped on the next save, and the value has to remain
+    # readable: ``app.wake_interval_migration`` carries it onto the displays
+    # once, and keeping it is what lets that be undone (or an older version
+    # be run against the same data).
     sleep_interval_s: int | None = Field(default=None, ge=1, le=604800)
     cells: list[Cell] = Field(default_factory=list)
     font: str | None = None
@@ -297,9 +292,14 @@ class Page(BaseModel):
     bleed_color: str = "#ffffff"
     icon: str | None = None
     # v0.71.0: page-level status bar. When enabled, an auto-managed
-    # status_bar cell sits at (0, 0, panel.w, STATUS_BAR_HEIGHT_PX) at
+    # status_bar cell sits at (0, 0, panel.w, <the bar's height>) at
     # the top of the layout; other cells are shifted / rescaled to
-    # fit into the remaining vertical space. ``status_bar_cell_id``
+    # fit into the remaining vertical space. #639: with the bar's
+    # Orientation set to vertical it is a column down the left or right
+    # edge at full height instead, and with its overlay option the
+    # composer draws it over the other cells (the stored cells still
+    # sit side by side; app.panel.fit_cells_to_panel reads the edge
+    # from the bar cell's shape). ``status_bar_cell_id``
     # points to the auto-managed cell so we can find + rescale + remove
     # it on toggle-off without confusing it with a user-added
     # tesserae_status widget placed elsewhere.

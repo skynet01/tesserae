@@ -74,6 +74,7 @@ from app.redirects import local_return_path
 from app.state.deck_model import Deck, DeckPage
 from app.state.deck_store import DeckStore
 from app.state.page_store import PageStore
+from app.state.rotation_model import paced_minutes
 from app.step_items import step_draw_count as _step_draw_count
 from app.step_items import step_draws as _step_draws
 from app.step_items import step_empty as _step_empty
@@ -699,13 +700,31 @@ def _nav_badge(deck: Deck) -> str:
     the deck is idle when it is not."""
     if deck.advance == "manual":
         return "By hand"
-    dwells = {p.effective_dwell_minutes(deck.advance_interval_minutes) for p in deck.pages}
-    if len(dwells) <= 1:
-        every = max(1, int(next(iter(dwells), deck.advance_interval_minutes) or 0))
+    # The pace the lineup really runs at: on the clock grid a dashboard
+    # shorter than the minimum hold stays up for the hold (#632), so the
+    # nominal time would badge a cadence the display never keeps.
+    lengths = [_paced_page_minutes(deck, p) for p in deck.pages]
+    if len(set(lengths)) <= 1:
+        every = max(1, int((lengths[0] if lengths else deck.advance_interval_minutes) or 0))
         return f"Every {every} min + tap"
     # Mixed per-page dwells: the fallback interval describes nothing the
     # cycle actually does, so badge the full loop instead (#266).
-    return f"Loop {max(1, int(deck.advance_cycle_minutes or 0))} min + tap"
+    return f"Loop {max(1, sum(lengths))} min + tap"
+
+
+def _paced_page_minutes(deck: Deck, page: DeckPage) -> int:
+    """How long ``page`` holds the display when the deck's timer runs: its
+    time, or the minimum hold where that is longer and the deck rides the
+    clock grid (the ``cycle`` trigger; see ``rotation_model.paced_minutes``)."""
+    dwell = page.effective_dwell_minutes(deck.advance_interval_minutes)
+    if _lineup_kind(deck) != "cycle":
+        return dwell
+    return paced_minutes(
+        dwell,
+        deck.advance_min_hold_minutes,
+        mode=deck.advance_mode,
+        step_count=len(deck.pages),
+    )
 
 
 def _nav_meta(deck: Deck) -> str:
@@ -748,12 +767,12 @@ def _cycle_fires_on(rotation: Any, day_start: datetime) -> list[datetime]:
         end = min(end, day_end)
         t = start
         while t < end and len(fires) < MAX_PROJECTED_FIRES:
-            for step in rotation.steps:
+            for index in range(len(rotation.steps)):
                 if t >= end:
                     break
                 if t >= day_start:
                     fires.append(t)
-                t += timedelta(minutes=step.dwell_minutes)
+                t += timedelta(minutes=rotation.step_minutes(index))
     return fires
 
 
@@ -1091,7 +1110,7 @@ def _design_cards(
                 "device_names": [device_names.get(d, d) for d in rot_device_ids],
                 "meta": (
                     f"{n} dashboard{'s' if n != 1 else ''}"
-                    f" · cycle {r.cycle_minutes} min · from {r.anchor}"
+                    f" · cycle {r.paced_cycle_minutes} min · from {r.anchor}"
                     + (f" to {r.end_at}" if r.end_at else "")
                 ),
                 "screens": [
@@ -1384,7 +1403,9 @@ def _step_input(deck: Deck, p: DeckPage, kind: str, evaluator: Any) -> StepInput
                 window = (_hm(v.get("start_local", "00:00")), _hm(v.get("end_local", "23:59")))
     return StepInput(
         dashboard_id=p.page_id,
-        dwell_minutes=p.effective_dwell_minutes(deck.advance_interval_minutes),
+        # As long as the clock grid makes it: a rotation's dashboard
+        # shorter than the minimum hold stays up for the hold (#632).
+        dwell_minutes=_paced_page_minutes(deck, p),
         conditional=bool(p.conditions),
         cond_label=(chip := _condition_chip(p.conditions, evaluator))[0],
         cond_title=chip[1],
@@ -3298,9 +3319,13 @@ def create_lineup() -> Response:
         # on an edit) gets that; the default is only for one that doesn't.
         smart = any(v in ("on", "true", "1") for v in form.getlist("advance_smart_sync"))
         deck = _merged_deck(deck, advance_smart_sync=smart)
-    elif _sleeps(deck.device_ids[0] if deck.device_ids else None):
+    elif deck.advance_trigger != "daily" and _sleeps(
+        deck.device_ids[0] if deck.device_ids else None
+    ):
         # A display that sleeps only shows the last send before each wake,
         # so a new lineup on one sends just before it wakes (smart sync).
+        # Not a daily lineup: its fire happens at its time and never waits,
+        # and the editor offers no switch to turn the flag back off (#625).
         deck = _merged_deck(deck, advance_smart_sync=True)
     consent = Consent.from_form(form)
     stranded = guard_change(deck.device_ids, deck.page_ids, consent)
@@ -3369,6 +3394,31 @@ def _deck_revision(deck: Deck) -> str:
 
     encoded = json.dumps(deck.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(encoded.encode()).hexdigest()[:20]
+
+
+# "When requested" in the "Ready for button presses" selects (#642): the
+# editors post and read this in place of a number of minutes.
+_ON_REQUEST = "request"
+
+
+def _ready_value(minutes: int | None, on_request: bool) -> int | str | None:
+    """A stored cadence as the editors' select value: minutes, None (the
+    dashboard uses the lineup's), or ``"request"``."""
+    return _ON_REQUEST if minutes == 0 and on_request else minutes
+
+
+def _parse_ready(raw: Any) -> tuple[int, bool] | None:
+    """An editor's "Ready for button presses" value as ``(minutes,
+    render_on_request)``: ``"request"`` or minutes 0..1440. None when it is
+    neither (absent, empty, not a number)."""
+    if raw == _ON_REQUEST:
+        return 0, True
+    if isinstance(raw, bool) or raw is None or raw == "":
+        return None
+    try:
+        return max(0, min(1440, int(raw))), False
+    except (TypeError, ValueError):
+        return None
 
 
 def _apply_page_refresh(page: DeckPage, raw: str | None) -> DeckPage:
@@ -3758,7 +3808,7 @@ def _editor_state(deck: Deck | None) -> dict[str, Any]:
         {
             "id": p.page_id,
             "dwell": p.dwell_minutes,
-            "override": p.refresh_interval_minutes,
+            "override": _ready_value(p.refresh_interval_minutes, p.render_on_request),
             "conditions": [c.model_dump(mode="json", exclude_none=True) for c in p.conditions],
         }
         for p in (deck.pages if deck is not None else [])
@@ -3799,7 +3849,11 @@ def _editor_state(deck: Deck | None) -> dict[str, Any]:
         "priority": deck.advance_priority if deck is not None else 0,
         "mode": deck.advance_mode if deck is not None else "scheduled",
         "minHold": deck.advance_min_hold_minutes if deck is not None else 5,
-        "cadence": deck.refresh_interval_minutes if deck is not None else 15,
+        "cadence": (
+            _ready_value(deck.refresh_interval_minutes, deck.render_on_request)
+            if deck is not None
+            else 15
+        ),
         "steps": steps,
         "pages": page_meta,
         "devices": devices,
@@ -3904,7 +3958,7 @@ def sidebar_step(deck_id: str, page_id: str) -> Response:
         step={
             "id": page_id,
             "dwell": step.dwell_minutes,
-            "override": step.refresh_interval_minutes,
+            "override": _ready_value(step.refresh_interval_minutes, step.render_on_request),
             "refresh": meta["refresh"],
             "conditions": [c.model_dump(mode="json", exclude_none=True) for c in step.conditions],
         },
@@ -3918,7 +3972,7 @@ def sidebar_step(deck_id: str, page_id: str) -> Response:
                 deck.advance_trigger == "interval" and caps["sleeps"] and not meta["refresh"]
             ),
             "keepReady": caps["inputs"] and deck.advance_trigger != "daily",
-            "cadence": deck.refresh_interval_minutes,
+            "cadence": _ready_value(deck.refresh_interval_minutes, deck.render_on_request),
             "readyLabel": (
                 "Ready for presses and taps"
                 if caps["buttons"] and caps["touch"]
@@ -3958,7 +4012,8 @@ def save_sidebar_step(deck_id: str, page_id: str) -> Response:
         return _edit_error_json(_EditError("Updates must be 0–1440 minutes.", 400, deck_id))
     if field == "pin" and (not isinstance(value, str) or len(value) > 4096):
         return _edit_error_json(_EditError("Invalid item key.", 400, deck_id))
-    if field in ("dwell", "override") and value is not None and not _is_int(value):
+    on_request = field == "override" and value == _ON_REQUEST
+    if field in ("dwell", "override") and value is not None and not (on_request or _is_int(value)):
         return _edit_error_json(_EditError("Choose a duration in minutes.", 400, deck_id))
     if field == "duplicate" and not isinstance(value, str):
         return _edit_error_json(_EditError("Choose a dashboard to add.", 400, deck_id))
@@ -4013,6 +4068,14 @@ def save_sidebar_step(deck_id: str, page_id: str) -> Response:
             if guard_change(deck.device_ids, [value], Consent()):
                 raise _EditError("The copy isn't bound to the lineup's displays.", 400, deck_id)
             pages.insert(index + 1, step.model_copy(update={"page_id": value}))
+        elif field == "override":
+            pages[index] = DeckPage.model_validate(
+                {
+                    **step.model_dump(),
+                    "refresh_interval_minutes": 0 if on_request else value,
+                    "render_on_request": on_request,
+                }
+            )
         else:
             pages[index] = DeckPage.model_validate({**step.model_dump(), step_fields[field]: value})
         saved = _merged_deck(deck, pages=pages, home_page_id=home, entry_page_id=entry)
@@ -4324,12 +4387,14 @@ def editor_save() -> Response:
     for pid in ordered:
         base = derived.get(pid) or DeckPage(page_id=pid)
         refresh = old[pid].refresh_interval_minutes if pid in old else None
+        on_request = old[pid].render_on_request if pid in old else False
         raw_override = form.get(f"override[{pid}]")
         if raw_override:
-            with contextlib.suppress(ValueError):
-                refresh = max(0, min(1440, int(raw_override)))
+            ready = _parse_ready(raw_override)
+            if ready is not None:
+                refresh, on_request = ready
         elif raw_override == "":
-            refresh = None
+            refresh, on_request = None, False
         dwell = old[pid].dwell_minutes if pid in old else None
         raw_dwell = form.get(f"dwell[{pid}]")
         if raw_dwell:
@@ -4345,6 +4410,7 @@ def editor_save() -> Response:
                     {
                         **base.model_dump(mode="json", exclude_none=True),
                         "refresh_interval_minutes": refresh,
+                        "render_on_request": on_request,
                         "dwell_minutes": dwell,
                         "conditions": _page_conditions(pid),
                     }
@@ -4392,6 +4458,11 @@ def editor_save() -> Response:
     else:
         adv_smart = keep("advance_smart_sync", False)
     adv_mode_raw = form.get("advance_mode") or keep("advance_mode", "scheduled")
+    # "Ready for button presses": minutes, or "request" (When requested).
+    cadence, on_request = _parse_ready(form.get("refresh_interval_minutes")) or (
+        keep("refresh_interval_minutes", 15),
+        keep("render_on_request", False),
+    )
     fields: dict[str, Any] = {
         "id": deck_id,
         "name": name,
@@ -4400,9 +4471,8 @@ def editor_save() -> Response:
         "pages": pages,
         "entry_page_id": entry,
         "home_page_id": home,
-        "refresh_interval_minutes": _form_int(
-            form, "refresh_interval_minutes", 0, 1440, keep("refresh_interval_minutes", 15)
-        ),
+        "refresh_interval_minutes": cadence,
+        "render_on_request": on_request,
         "advance": advance_raw,
         "advance_interval_minutes": _form_int(
             form, "advance_interval_minutes", 1, 10_080, keep("advance_interval_minutes", 30)
@@ -4719,6 +4789,9 @@ def push(deck_id: str) -> Response:
     warmed = failed = 0
     for device_id in deck.device_ids:
         for page in deck.pages:
+            if deck.renders_on_request(page.page_id):
+                # "When requested": drawn when a press asks for it, not now.
+                continue
             if pusher.warm_deck_page(page.page_id, device_id):
                 warmed += 1
             else:

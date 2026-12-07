@@ -632,27 +632,18 @@ def test_first_daytime_checkin_steps_by_the_cadence_after_an_overnight_hold(app:
     assert update.at == morning + 3600
 
 
-def test_a_page_declared_wake_interval_sets_the_checkin_gap(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A device set to 15 minutes showing a page that declares an hour (#144)
-    is woken hourly, so its check-ins step by the hour, not the setting."""
+def test_checkin_gap_is_the_devices_own_interval_whatever_is_on_its_glass() -> None:
+    """#629: the dashboard on the glass has no say. The order is a sign's
+    measured cadence, the device's stored interval, the kind default."""
     from types import SimpleNamespace
 
-    from flask import Flask
-
     import app.next_update as nu
-    from app import page_cadence
 
-    device = SimpleNamespace(id="desk", config_schema={})
-    monkeypatch.setattr(page_cadence, "page_sleep_interval_s", lambda _d: 3600)
-    with Flask(__name__).app_context():
-        assert nu._checkin_gap_s(device, None, {"sleep_interval_s": 900}) == 3600.0
-        # a sign's measured cadence is still what it actually does
-        assert nu._checkin_gap_s(device, None, {}, {"checkin_gap_s": 600.0}) == 600.0
-    monkeypatch.setattr(page_cadence, "page_sleep_interval_s", lambda _d: None)
-    with Flask(__name__).app_context():
-        assert nu._checkin_gap_s(device, None, {"sleep_interval_s": 900}) == 900.0
+    device = SimpleNamespace(id="desk", config_schema={"sleep_interval_s": {"default": 300}})
+    assert nu._checkin_gap_s(device, None, {"sleep_interval_s": 900}) == 900.0
+    assert nu._checkin_gap_s(device, None, {}, {"checkin_gap_s": 600.0}) == 600.0
+    assert nu._checkin_gap_s(device, None, {}) == 300.0
+    assert not hasattr(nu, "_page_cadence_s")
 
 
 def test_a_change_after_the_next_checkin_names_both_checkins() -> None:
@@ -681,3 +672,95 @@ def test_a_change_after_the_next_checkin_names_both_checkins() -> None:
     assert "after it" not in nu.describe(soon, reach, tz=UTC, now=NOW)["detail"]
     # Nothing scheduled: the next check-in is still the one reported.
     assert _compute(None, reach).next_checkin_at == NOW + 11 * 60 * MIN
+
+
+# -- a display's own hold (#663) ---------------------------------------------
+
+
+def test_next_update_names_the_end_of_a_sent_hold(app: Flask) -> None:
+    """A picture sent with "Hold for" keeps the lineup off the display, and
+    the display goes back to its lineup when the hold ends: that moment is
+    the next update, not the step the lineup takes in the meantime."""
+    client = app.test_client()
+    _sign_in(client)
+    _register(app, client, "panel")
+    _seed_loop(app, "panel")  # steps every 15 minutes
+    device = app.config["DEVICE_REGISTRY"].devices["panel"]
+    until = app.config["SCHEDULER"].hold_sent("panel", 90)
+    with app.test_request_context("/"):
+        timing = nu.DeviceTiming(device)
+        assert timing.hold is not None
+        assert timing.hold.reason == nu.REASON_MANUAL_HOLD and timing.hold.rejoins
+        assert timing.hold.until == pytest.approx(until.timestamp())
+        said = timing.view()
+    assert said["held"] is True
+    assert said["reason"] == "held by a manual hold"
+    assert "held until " in said["text"] and "by a manual hold" in said["text"]
+    # The lineup's next step is at most 15 minutes off; the update is not.
+    assert said["at"] >= until.timestamp()
+
+
+def test_next_update_is_unchanged_once_the_hold_is_released(app: Flask) -> None:
+    client = app.test_client()
+    _sign_in(client)
+    _register(app, client, "panel")
+    _seed_loop(app, "panel")
+    device = app.config["DEVICE_REGISTRY"].devices["panel"]
+    app.config["SCHEDULER"].hold_sent("panel", 90)
+    app.config["SCHEDULER"].clear_sent_hold("panel")
+    with app.test_request_context("/"):
+        timing = nu.DeviceTiming(device)
+        assert timing.hold is None
+        assert timing.view()["held"] is False
+
+
+def test_a_button_hold_reads_the_same_as_a_sent_one(app: Flask) -> None:
+    from datetime import timedelta
+
+    from app.state.device_rotation_state_model import DeviceRotationState
+
+    client = app.test_client()
+    _sign_in(client)
+    _register(app, client, "panel")
+    _seed_loop(app, "panel")
+    device = app.config["DEVICE_REGISTRY"].devices["panel"]
+    until = datetime.now(UTC) + timedelta(minutes=40)
+    app.config["DEVICE_ROTATION_STATE_STORE"].upsert(
+        DeviceRotationState(device_id="panel", rotation_id="loop", override_until=until)
+    )
+    with app.test_request_context("/"):
+        said = nu.DeviceTiming(device).view()
+    assert said["reason"] == "held by a manual hold"
+    assert said["at"] >= until.timestamp() - 1
+
+
+def test_a_hold_waiting_for_a_sleeping_display_ends_after_its_check_in(
+    app: Flask, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The display has not collected the frame, so the hold will be counted
+    again from when it does: its end is told from the next check-in."""
+    client = app.test_client()
+    _sign_in(client)
+    _register(app, client, "panel")
+    _seed_loop(app, "panel")
+    device = app.config["DEVICE_REGISTRY"].devices["panel"]
+    now = time.time()
+    checkin = now + 3 * 3600
+    monkeypatch.setattr(
+        nu,
+        "reach_for_device",
+        lambda d, now=None: nu.Reach(nu.MODE_SLEEPS, next_checkin_at=checkin, gap_s=4 * 3600),
+    )
+    app.config["SCHEDULER"].hold_sent("panel", 60, awaiting_digest="abc123")
+    with app.test_request_context("/"):
+        hold = nu.hold_for_device(device, now=now)
+    assert hold is not None and hold.reason == nu.REASON_MANUAL_HOLD
+    # Sixty minutes from the check-in, not from the push.
+    assert hold.until == pytest.approx(checkin + 3600)
+
+
+def test_the_longest_hold_still_wins() -> None:
+    reach = nu.Reach(nu.MODE_CONNECTED, live=True)
+    said = _say(NOW + 5 * MIN, reach, nu.Hold(NOW + 30 * MIN, nu.REASON_MANUAL_HOLD, rejoins=True))
+    assert said["at"] == NOW + 30 * MIN
+    assert said["held"] is True and said["reason"] == "held by a manual hold"

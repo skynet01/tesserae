@@ -67,6 +67,8 @@ PAGES = [
     "/events",
     "/send",
     "/stats/",
+    "/agent",
+    "/agent?connect=1",
     "/themes",
     "/themes/new",
     "/schedules/new",
@@ -142,6 +144,8 @@ _SWEEP_JS = r"""
       && !(el.tagName === 'A' && el.querySelector('img') && !el.textContent.trim())
       // a lineup editor tile's full-cover button is the tile itself, not an action in a row
       && !el.matches('.dxe-sel')
+      // the same on the Lineups pages: the cover that opens a tile's dashboard sidebar
+      && !el.matches('.ds-tile-open')
       && !/^(close|dismiss|hide)\b/i.test(el.getAttribute('aria-label') || '')
       && el.getAttribute('type') !== 'hidden' && vis(el))
     .filter((el, _, all) => !all.some((o) => o !== el && o.contains(el)));

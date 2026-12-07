@@ -1148,6 +1148,20 @@ def create_app(
     if not is_watcher:
         rebuild_transport()
 
+    # A dashboard's "Device wake-up interval" is retired (#629): the interval
+    # is set on the display only. Carry what dashboards had asked for onto
+    # the displays once, so that none starts waking more often than it did.
+    # After the transport is up, because the rule reads which dashboard is on
+    # each display's glass (the push manager) and saving a display's config
+    # delivers it. A no-op on every start after the first.
+    if not is_watcher:
+        from app import wake_interval_migration
+
+        try:
+            wake_interval_migration.run(app)
+        except Exception:
+            logger.exception("wake interval migration failed; no display was changed by it")
+
     # Docker bridge networking gives us an internal IP that LAN
     # clients can't reach. If TESSERAE_HOST_IP isn't set and the
     # auto-detected IP looks like a Docker bridge, panels will see
@@ -1371,14 +1385,18 @@ def create_app(
     logs_routes.register(app)
     touch_monitor_routes.register(app)
     native_routes.register(app)
+    if not testing and not is_watcher:
+        native_routes.start_timetable(app)
     page_routes.register(app)
     onboarding.register(app)
     themes_routes.register(app)
     webhook_routes.register(app)
-    from app import agent_activity, jobs, mcp_api
+    from app import agent_activity, agent_page, jobs, mcp_api, whats_new
 
     # The activity bus must exist before mcp_api narrates its first call.
     agent_activity.register(app)
+    agent_page.register(app)
+    whats_new.register(app)
     jobs.register(app)
     mcp_api.register(app)
     trmnl_api.register(app)
@@ -1556,6 +1574,12 @@ def create_app(
 
     register_preview_color(app)
 
+    def _safe_onboarded(store: SettingsStore) -> bool:
+        try:
+            return bool(onboarding.is_onboarded(store))
+        except Exception:
+            return False
+
     @app.context_processor
     def _inject_nav_data() -> dict[str, Any]:
         """Make the list of admin-equipped plugins available to every
@@ -1597,11 +1621,13 @@ def create_app(
                 "community_discussions_url": "https://github.com/dmellok/tesserae/discussions",
                 "community_discord_url": "https://discord.gg/6qmwkGhGR7",
                 "community_sponsor_url": "https://github.com/sponsors/dmellok",
+                "community_kofi_url": "https://ko-fi.com/dmellok",
                 "update_status": None,
                 "mcp_bridge_update": None,
                 "nav_widget_updates": None,
                 "agent_watch_enabled": False,
                 "agent_editor_enabled": False,
+                "whats_new": None,
             }
         # Installs that never answered the opt-in question (skipped the wizard,
         # or predate it) get a one-click prompt in the header until they do.
@@ -1642,14 +1668,15 @@ def create_app(
             "community_discussions_url": "https://github.com/dmellok/tesserae/discussions",
             "community_discord_url": "https://discord.gg/6qmwkGhGR7",
             "community_sponsor_url": "https://github.com/sponsors/dmellok",
+            "community_kofi_url": "https://ko-fi.com/dmellok",
             # Cached "update available" status for the topbar icon. Reads the
             # last background-refreshed result (never blocks the render); off
             # entirely when online features are disabled. See app/version_check.
             "update_status": _version_check.status(app),
             # The connected tesserae-mcp bridge, only when it is behind the
-            # release this repo ships. Mirrors the Settings -> System -> MCP
-            # card in the topbar so an operator notices without opening
-            # Settings; None (no badge) whenever there is nothing to do.
+            # release this repo ships. Mirrors the Agent page's bridge row
+            # in the topbar so an operator notices without opening that
+            # page; None (no badge) whenever there is nothing to do.
             "mcp_bridge_update": _mcp_bridge_update(store),
             # Installed catalog widgets with a newer release in the index, for
             # the count on the sidebar's Widgets entry. Answers from the
@@ -1666,6 +1693,17 @@ def create_app(
             # surface and the editor are separately gated, so with the editor
             # off the toast narrates but doesn't link anywhere.
             "agent_editor_enabled": experiments.is_enabled("composer"),
+            # The pictured list of what a new version brought, raised as a
+            # dialog once after an update. None on every other request. See
+            # app/whats_new.
+            "whats_new": whats_new.template_context(
+                whats_new.for_shell(
+                    store,
+                    str(app.config.get("APP_VERSION") or ""),
+                    onboarded=store is not None and _safe_onboarded(store),
+                ),
+                str(app.config.get("APP_VERSION") or ""),
+            ),
         }
 
     @app.get("/")

@@ -151,6 +151,24 @@ def test_import_into_an_empty_server_keeps_ids_and_pictures(app: Flask, tmp_path
     assert (page_assets.assets_dir(root, "bbbbbbbbbbbb") / asset).read_bytes() == PNG
 
 
+def test_a_vertical_overlaid_status_bar_survives_export_and_import(app: Flask) -> None:
+    """#639: where the bar sits is its cell's shape and how it is drawn is
+    its cell's options, so both travel with the dashboard, into a copy too."""
+    store = app.config["PAGE_STORE"]
+    page = _grid()
+    placed = {"orientation": "vertical", "bar_side": "right", "bar_width": "slim", "overlay": True}
+    bar = page.cells[0].model_copy(update={"x": 760, "y": 0, "w": 40, "h": 480, "options": placed})
+    body = page.cells[1].model_copy(update={"x": 0, "y": 0, "w": 760, "h": 480})
+    store.save(page.model_copy(update={"cells": [bar, body]}))
+
+    report = _apply(app, _export(app, ["aaaaaaaaaaaa"]))
+
+    copy = store.get(report.page_ids["aaaaaaaaaaaa"])
+    assert copy.status_bar_enabled and copy.status_bar_cell_id == copy.cells[0].id
+    assert copy.cells[0].options == placed
+    assert [(c.x, c.y, c.w, c.h) for c in copy.cells] == [(760, 0, 40, 480), (0, 0, 760, 480)]
+
+
 def test_a_copy_gets_new_ids_and_every_reference_follows(app: Flask) -> None:
     store = app.config["PAGE_STORE"]
     store.save(_grid())
@@ -348,3 +366,50 @@ def test_duplicate_keeps_the_status_bar_pointing_at_the_copy(app: Flask) -> None
     client.post("/pages/aaaaaaaaaaaa/duplicate")
     copy = next(p for p in store.list() if p.id != "aaaaaaaaaaaa")
     assert copy.status_bar_cell_id == copy.cells[0].id != "bar"
+
+
+# -- the retired dashboard wake interval (#629) ------------------------------
+
+
+def test_an_old_export_with_a_wake_interval_imports_and_ignores_it(app: Flask) -> None:
+    """A file written before #629 carries ``sleep_interval_s`` on a
+    dashboard. It imports cleanly, the dashboard arrives without it, and a
+    value this version would not even accept cannot fail the import."""
+    store = app.config["PAGE_STORE"]
+    store.save(_grid())
+    doc = _export(app, ["aaaaaaaaaaaa"])
+    store.delete("aaaaaaaaaaaa")
+
+    doc["dashboards"][0]["page"]["sleep_interval_s"] = 86400
+    report = _apply(app, doc)
+    assert report.created_pages == ["Kitchen"]
+    page = store.get("aaaaaaaaaaaa")
+    assert page is not None and page.sleep_interval_s is None
+    assert page.cells[1].id == "c1"
+
+    for nonsense in (0, -1, "daily", 10**9, None):
+        store.delete("aaaaaaaaaaaa")
+        doc["dashboards"][0]["page"]["sleep_interval_s"] = nonsense
+        _apply(app, doc)
+        assert store.get("aaaaaaaaaaaa").sleep_interval_s is None
+
+
+def test_an_export_no_longer_carries_the_wake_interval(app: Flask) -> None:
+    app.config["PAGE_STORE"].save(_grid(sleep_interval_s=3600))
+    doc = _export(app, ["aaaaaaaaaaaa"])
+    assert "sleep_interval_s" not in doc["dashboards"][0]["page"]
+
+
+def test_replacing_a_dashboard_keeps_its_stored_wake_interval(app: Flask) -> None:
+    """The value a dashboard had before #629 is kept so the migration can be
+    undone. Importing over that dashboard must not be what destroys it, nor
+    may the file's own value replace it."""
+    store = app.config["PAGE_STORE"]
+    store.save(_grid(name="Kitchen v2"))
+    doc = _export(app, ["aaaaaaaaaaaa"])
+    doc["dashboards"][0]["page"]["sleep_interval_s"] = 120
+    store.save(_grid(sleep_interval_s=3600))
+
+    report = _apply(app, doc, pages={"aaaaaaaaaaaa"})
+    assert report.replaced_pages == ["Kitchen v2"]
+    assert store.get("aaaaaaaaaaaa").sleep_interval_s == 3600

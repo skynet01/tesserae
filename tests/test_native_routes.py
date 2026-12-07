@@ -73,7 +73,7 @@ def test_editor_saves_a_scene_and_refuses_one_without_pages(app: Flask) -> None:
     assert "no pages" in bad.get_json()["error"]
     ok = client.put("/devices/native/sticky/scene.json", json=SCENE)
     assert ok.status_code == 200
-    assert ok.get_json() == {"ok": True, "connected": False}
+    assert ok.get_json()["ok"] is True and ok.get_json()["connected"] is False
     assert client.get("/api/v1/device/sticky/native/scene", headers=auth).get_json() == SCENE
     assert client.get("/devices/native/sticky").status_code == 200
 
@@ -180,9 +180,14 @@ def test_off_by_default_and_each_device_is_turned_on_by_itself(app: Flask) -> No
         client.post("/devices/native/sticky/enabled.json", json={"enabled": True}).status_code
         == 200
     )
-    assert heartbeat_config()["native"] is True
+    on = heartbeat_config()
+    assert on["native"] is True
+    # Drawing a scene, it is told how long that scene lets it sleep.
+    assert on["sleep_interval_s"] == native_routes.wake_every_s(native_routes.DEFAULT_SCENE)
     client.post("/devices/native/sticky/enabled.json", json={"enabled": False})
-    assert heartbeat_config()["native"] is False
+    off = heartbeat_config()
+    assert off["native"] is False
+    assert off.get("sleep_interval_s") != native_routes.WAKE_DEFAULT_S
 
     # The experiment off: the routes are gone, and a device that was on is told to stop.
     client.post("/devices/native/sticky/enabled.json", json={"enabled": True})
@@ -223,6 +228,9 @@ def test_pictures_come_out_in_the_glass_s_own_form() -> None:
     assert len(four) == 40 * 20 and set(four) <= {0, 85, 170, 255} and len(set(four)) == 4
     two = native_pictures.to_glass(png.getvalue(), 40, 20, 2, cover=False)
     assert set(two) == {0, 255}
+    # A panel of sixteen greys gets all of them, each a multiple of 17.
+    sixteen = native_pictures.to_glass(png.getvalue(), 40, 20, 16, cover=False)
+    assert len(sixteen) == 40 * 20 and set(sixteen) == {17 * i for i in range(16)}
     lit = native_pictures.to_glass(png.getvalue(), 16, 16, 0, cover=True)  # cropped to fill
     assert len(lit) == 16 * 16 * 2
 
@@ -277,5 +285,816 @@ def test_an_agent_reads_and_writes_a_scene(app: Flask) -> None:
     saved = client.put("/api/mcp/native/sticky/scene", json={"scene": SCENE})
     assert saved.status_code == 200
     assert client.get("/api/mcp/native/sticky/scene").get_json()["scene"] == SCENE
+    assert saved.get_json()["enabled"] is False  # saving alone leaves it on dashboards
+    on = client.put("/api/mcp/native/sticky/scene", json={"scene": SCENE, "enabled": True})
+    assert on.get_json()["enabled"] is True
+    # An open editor sees the save: the mark it watches has moved.
+    before = client.get("/devices/native/sticky/values.json").get_json()["scene_mark"]
+    changed = {**SCENE, "data": {"lamp": True}}
+    client.put("/api/mcp/native/sticky/scene", json={"scene": changed})
+    assert client.get("/devices/native/sticky/values.json").get_json()["scene_mark"] != before
     assert client.put("/api/mcp/native/sticky/scene", json={"scene": {}}).status_code == 422
     assert client.get("/api/mcp/native/nobody/scene").status_code == 404
+
+
+def test_the_daily_heartbeat_says_how_far_native_screens_are_taken_up(app: Flask) -> None:
+    client = app.test_client()
+    _register(app, client)
+    settings = app.config["SETTINGS_STORE"]
+    device = app.config["DEVICE_REGISTRY"].get("sticky")
+    assert native_routes.usage(settings, [device]) == {
+        "native_on": True,
+        "native": False,
+        "native_custom": False,
+    }
+    grid = {"scene": 0, "pages": [{"id": "p", "root": {"type": "grid", "children": []}}]}
+    client.put("/devices/native/sticky/scene.json", json=grid)
+    client.post("/devices/native/sticky/enabled.json", json={"enabled": True})
+    assert native_routes.usage(settings, [device])["native"] is True
+    assert native_routes.usage(settings, [device])["native_custom"] is False
+    drawn = {"scene": 0, "pages": [{"id": "p", "root": {"type": "box", "children": []}}]}
+    client.put("/devices/native/sticky/scene.json", json=drawn)
+    assert native_routes.usage(settings, [device])["native_custom"] is True
+    settings.patch_section("experiments", {"native_screens": False})
+    assert native_routes.usage(settings, [device]) == {
+        "native_on": False,
+        "native": False,
+        "native_custom": False,
+    }
+
+
+def test_a_change_home_assistant_announces_reaches_only_the_devices_that_read_it() -> None:
+    hub = native_routes.NativeHub()
+    kitchen, hall = hub.subscribe("kitchen"), hub.subscribe("hall")
+    hub.watch("kitchen", {"light.kitchen"})
+    hub.watch("hall", {"light.hall"})
+    assert hub.live_state("light.kitchen") == (False, None)  # no session yet: ask instead
+    hub.live_snapshot([{"entity_id": "light.kitchen", "state": "off"}])
+    assert kitchen.get_nowait() == ("poll", None) and hall.get_nowait() == ("poll", None)
+    hub.live_change("light.kitchen", {"entity_id": "light.kitchen", "state": "on"})
+    assert kitchen.get_nowait() == ("poll", None)
+    assert hall.empty()
+    assert hub.live_state("light.kitchen") == (True, {"entity_id": "light.kitchen", "state": "on"})
+    hub.live_lost()
+    assert hub.live_state("light.kitchen") == (False, None)
+
+
+def test_a_scene_names_the_entities_it_reads() -> None:
+    scene = {
+        "sources": {
+            "a": {"ha": "sensor.a", "attribute": "x"},
+            "b": {"todo": "todo.b"},
+            "c": {"picture": {"ha": "media_player.c"}},
+            "d": {"picture": {"page": "abc"}},
+        }
+    }
+    assert native_routes.scene_entities(scene) == {"sensor.a", "todo.b", "media_player.c"}
+
+
+def test_history_is_evenly_spaced_and_holds_the_last_reading(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from app import native_pictures
+
+    now = datetime.now(UTC)
+    rows = [
+        {"state": "10", "last_changed": (now - timedelta(hours=30)).isoformat()},
+        {"state": "unavailable", "last_changed": (now - timedelta(hours=20)).isoformat()},
+        {"state": "20", "last_changed": (now - timedelta(hours=12)).isoformat()},
+        {"state": "30.5", "last_changed": (now - timedelta(hours=1)).isoformat()},
+    ]
+
+    class Core:
+        def history(self, entity_id: str, hours: int = 24) -> list[dict[str, str]]:
+            return rows
+
+    monkeypatch.setattr(native_pictures, "_ha", lambda app: Core())
+    points = native_pictures.history_points(Flask(__name__), "sensor.t", hours=24, points=5)
+    assert points == [10.0, 10.0, 20.0, 20.0, 30.5]
+    assert native_routes.scene_entities({"sources": {"h": {"history": "sensor.t"}}}) == {"sensor.t"}
+
+
+def test_a_palette_from_a_picture_reads_on_itself() -> None:
+    import io
+
+    from PIL import Image
+
+    from app import native_pictures
+
+    def cover(colours: list[tuple[tuple[int, int, int], tuple[int, int, int, int]]]) -> bytes:
+        img = Image.new("RGB", (64, 64), colours[0][0])
+        for colour, box in colours[1:]:
+            img.paste(colour, box)
+        out = io.BytesIO()
+        img.save(out, "PNG")
+        return out.getvalue()
+
+    # A dark cover with a small orange detail: the detail is the accent.
+    vivid = native_pictures.palette_of(
+        cover([((40, 30, 60), (0, 0, 0, 0)), ((255, 120, 20), (4, 4, 14, 14))])
+    )
+    red, green, blue = (int(vivid["accent"][i : i + 2], 16) for i in (1, 3, 5))
+    assert red > green > blue
+    # Black and white: nothing is invented, the accent stays close to grey.
+    plain = native_pictures.palette_of(
+        cover([((250, 250, 245), (0, 0, 0, 0)), ((10, 10, 10), (0, 0, 32, 64))])
+    )
+    r, g, b = (int(plain["accent"][i : i + 2], 16) for i in (1, 3, 5))
+    assert max(r, g, b) - min(r, g, b) < 40
+    for made in (vivid, plain):
+        assert set(made) >= {"page", "card", "accent", "on_accent", "text", "muted", "line"}
+        assert (
+            native_pictures._contrast(
+                tuple(int(made["text"][i : i + 2], 16) for i in (1, 3, 5)),  # type: ignore[arg-type]
+                tuple(int(made["card"][i : i + 2], 16) for i in (1, 3, 5)),  # type: ignore[arg-type]
+            )
+            > 7
+        )
+
+
+def test_the_preview_page_is_good_for_its_ticket_alone(app: Flask) -> None:
+    client = app.test_client()
+    _register(app, client)
+    hub = app.config["NATIVE_HUB"]
+    ticket = hub.put_job(
+        {"scene": SCENE, "values": {}, "w": 800, "h": 480, "kind": 1, "page": 0, "ready": False}
+    )
+    assert client.get(f"/compose/_native/{ticket}").status_code == 200
+    job = client.get(f"/compose/_native/{ticket}/job.json").get_json()
+    assert job["scene"] == SCENE and job["ready"] is False
+    asked = client.get(
+        f"/compose/_native/{ticket}/asks", query_string={"list": '[["bg","800","480"]]'}
+    )
+    assert asked.status_code == 204
+    assert hub.job(ticket)["asks"] == [["bg", "800", "480"]]
+    assert client.get(f"/compose/_native/{ticket}/picture/bg?w=800&h=480").status_code == 404
+    hub.drop_job(ticket)
+    assert client.get(f"/compose/_native/{ticket}").status_code == 404
+    assert client.get("/compose/_native/nonsense/job.json").status_code == 404
+
+
+def test_a_widget_s_data_is_read_by_path() -> None:
+    from app import native_pictures
+
+    data = {
+        "current": {"temp": 18.4, "summary": "Cloudy"},
+        "hourly": [{"t": "09", "temp": 17}, {"t": "12", "temp": 21}],
+        "days": [{"name": "Tue", "high": 22}],
+    }
+    assert native_pictures.field_of(data, "current.temp") == 18.4
+    assert native_pictures.field_of(data, "hourly[].temp") == [17, 21]
+    assert native_pictures.field_of(data, "days[0].high") == 22
+    assert native_pictures.field_of(data, "nothing.here") is None
+    rows = native_pictures.widget_value(
+        data, {"field": "hourly", "rows": {"text": "t", "detail": "temp"}}
+    )
+    assert rows == [{"text": "09", "detail": "17"}, {"text": "12", "detail": "21"}]
+    assert native_pictures.widget_value(data, {"field": "current.summary"}) == "Cloudy"
+
+
+def test_a_widget_feeds_a_scene_its_data(app: Flask, monkeypatch: pytest.MonkeyPatch) -> None:
+    from app import native_pictures
+
+    client = app.test_client()
+    _register(app, client)
+    calls = []
+
+    def probe(app_: Flask, key: str, options: Any) -> tuple[Any, str, str | None]:
+        calls.append(key)
+        return {"current": {"temp": 18.4}}, "live", None
+
+    monkeypatch.setattr(native_pictures, "widget_probe", probe)
+    got = client.post(
+        "/devices/native/sticky/preview.json",
+        json={
+            "sources": {
+                "out": {"widget": "weather", "field": "current.temp"},
+                "out2": {"widget": "weather", "field": "current.temp"},
+            }
+        },
+    )
+    assert got.get_json()["values"] == {"out": 18.4, "out2": 18.4}
+    assert calls == ["weather"]  # one fetch feeds every key that reads the widget
+
+
+def test_a_picture_can_be_named_by_an_address_in_a_widget_s_data(
+    app: Flask, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app import native_pictures
+
+    native_pictures._probe_kept.clear()
+    data = {"items": [{"thumb": "https://example.org/a.jpg"}, {"thumb": ""}]}
+    monkeypatch.setattr(native_pictures, "widget_probe", lambda a, k, o: (data, "live", None))
+    of = {"widget": "news", "field": "items[0].thumb"}
+    assert native_pictures.picture_address(app, of) == "https://example.org/a.jpg"
+    first = native_pictures.picture_word(app, {"picture": of})
+    assert first and first.startswith("u")
+    # No address there: no picture, and nothing is fetched.
+    assert (
+        native_pictures.picture_word(
+            app, {"picture": {"widget": "news", "field": "items[1].thumb"}}
+        )
+        is None
+    )
+    # Another address is another picture.
+    other = native_pictures.picture_word(app, {"picture": {"url": "https://example.org/b.jpg"}})
+    assert other and other != first
+    # A widget shown whole is still a render of it, on a timer.
+    assert str(native_pictures.picture_word(app, {"picture": {"widget": "news"}})).startswith("t")
+
+
+def test_a_public_api_feeds_values_from_one_fetch(
+    app: Flask, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app import native_pictures
+
+    client = app.test_client()
+    _register(app, client)
+    asked: list[str] = []
+
+    def answer(url: str) -> Any:
+        asked.append(url)
+        if url.endswith("/pulls"):
+            return [{"n": 1}, {"n": 2}, {"n": 3}]
+        return {"stargazers_count": 1343, "owner": {"login": "someone"}}
+
+    monkeypatch.setattr(native_pictures, "json_from", answer)
+    repo = "https://api.example.org/repos/a/b"
+    got = client.post(
+        "/devices/native/sticky/preview.json",
+        json={
+            "sources": {
+                "stars": {"json": repo, "field": "stargazers_count"},
+                "who": {"json": repo, "field": "owner.login"},
+                "prs": {"json": repo + "/pulls", "count": True},
+            }
+        },
+    ).get_json()["values"]
+    assert got == {"stars": 1343, "who": "someone", "prs": 3}
+    assert sorted(asked) == [repo, repo + "/pulls"]  # each address once, whatever the order
+
+
+def test_an_api_with_nothing_yet_is_asked_again_soon_but_not_at_once(
+    app: Flask, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app import native_pictures
+
+    client = app.test_client()
+    _register(app, client)
+    answers: list[Any] = [{}, [{"total": 4}, {"total": 9}]]
+    asked = []
+
+    def answer(url: str) -> Any:
+        asked.append(url)
+        return answers[min(len(asked), len(answers)) - 1]
+
+    monkeypatch.setattr(native_pictures, "json_from", answer)
+    body = {"sources": {"weeks": {"json": "https://api.example.org/stats", "field": "[].total"}}}
+
+    def look() -> Any:
+        return client.post("/devices/native/sticky/preview.json", json=body).get_json()["values"]
+
+    assert look() == {} and look() == {}
+    assert len(asked) == 1  # the second look did not ask again
+    app.config["NATIVE_HUB"].forget("wait:")  # a minute on
+    assert look() == {"weeks": [4, 9]}
+
+
+def test_a_calendar_s_events_carry_what_a_page_about_one_shows(
+    app: Flask, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app import native_pictures
+
+    class Core:
+        def request_json(self, path: str) -> list[dict[str, Any]]:
+            return [
+                {
+                    "summary": "Dentist",
+                    "start": {"dateTime": "2026-12-03T11:15:00+00:00"},
+                    "end": {"dateTime": "2026-12-03T12:00:00+00:00"},
+                    "location": "12 Quay St",
+                    "description": "Check-up",
+                },
+                {"summary": "Bins", "start": {"date": "2026-12-04"}, "end": {"date": "2026-12-05"}},
+            ]
+
+    monkeypatch.setattr(native_pictures, "_ha", lambda app: Core())
+    timed, all_day = native_pictures.calendar_events(app, "calendar.home")
+    assert timed["text"] == timed["title"] == "Dentist"
+    assert (timed["start"], timed["end"], timed["day"]) == ("11:15", "12:00", "Thu 3 Dec")
+    assert (timed["where"], timed["notes"], timed["all_day"]) == ("12 Quay St", "Check-up", False)
+    assert (all_day["start"], all_day["end"], all_day["all_day"]) == ("All day", "", True)
+
+
+def test_a_sleeping_screen_wakes_as_often_as_its_scene_needs(app: Flask) -> None:
+    page = {"id": "a", "root": {"type": "grid", "children": [{"type": "value", "bind": "t"}]}}
+    clock = {"id": "b", "root": {"type": "col", "children": [{"type": "clock"}]}}
+    assert native_routes.wake_every_s({"pages": [page]}) == 900
+    assert native_routes.wake_every_s({"pages": [page, clock]}) == 60
+    assert native_routes.wake_every_s({"pages": [page, clock], "wake_every": 3600}) == 3600
+    assert native_routes.wake_every_s({"pages": [page], "wake_every": 5}) == 30
+    assert native_routes.wake_every_s({"pages": [page], "look": "os7"}) == 60
+    assert native_routes.wake_every_s({"pages": [page], "look": "os7", "wake_every": 900}) == 900
+    assert native_routes.wake_every_s({"pages": [page], "wake_every": True}) == 900
+
+
+def test_a_save_works_out_the_holds_when_the_scene_asks(
+    app: Flask, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = app.test_client()
+    _register(app, client)
+    lamp = {
+        "entity_id": "light.sofa",
+        "state": "on",
+        "attributes": {"friendly_name": "Sofa", "supported_color_modes": ["hs"]},
+    }
+    monkeypatch.setattr(native_routes, "_ha_states", lambda _app: {"light.sofa": lamp})
+    scene = {
+        "scene": 0,
+        "touches": "auto",
+        "pages": [
+            {
+                "id": "home",
+                "root": {
+                    "type": "grid",
+                    "cols": 1,
+                    "rows": 1,
+                    "children": [{"type": "light", "id": "n1", "entity": "light.sofa"}],
+                },
+            }
+        ],
+    }
+    drafted = client.post("/devices/native/sticky/touches.json", json=scene).get_json()
+    assert drafted["given"] == ["n1"]
+    assert drafted["touches"][0]["hold"] == "Opens its controls: brightness and colour"
+    assert client.get("/devices/native/sticky/scene.json").get_json() != drafted["scene"]
+    assert client.put("/devices/native/sticky/scene.json", json=scene).status_code == 200
+    saved = client.get("/devices/native/sticky/scene.json").get_json()
+    assert saved == drafted["scene"]
+    assert [p["id"] for p in saved["pages"]] == ["home", "n1_more"]
+    # Without the word on the document a scene is saved as it came.
+    plain = {k: v for k, v in scene.items() if k != "touches"}
+    client.put("/devices/native/sticky/scene.json", json=plain)
+    assert client.get("/devices/native/sticky/scene.json").get_json() == plain
+
+
+def test_a_number_can_be_scaled_on_its_way_to_home_assistant(
+    app: Flask, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = app.test_client()
+    auth = _register(app, client)
+    calls: list[Any] = []
+
+    class Ha:
+        def call_service(self, domain: str, name: str, data: dict[str, Any]) -> None:
+            calls.append((domain, name, data))
+
+    monkeypatch.setattr(native_routes, "_ha_module", lambda _app: Ha())
+    scene = {
+        **SCENE,
+        "actions": {
+            "vol": {
+                "ha": "media_player.volume_set",
+                "entity_id": "media_player.k",
+                "value_key": "volume_level",
+                "scale": 0.01,
+            }
+        },
+    }
+    client.put("/devices/native/sticky/scene.json", json=scene)
+    sent = client.post(
+        "/api/v1/device/sticky/native/action", headers=auth, json={"id": "vol", "value": 40}
+    )
+    assert sent.status_code == 200
+    assert calls == [
+        ("media_player", "volume_set", {"entity_id": "media_player.k", "volume_level": 0.4})
+    ]
+
+
+def test_the_editor_knows_a_page_that_was_never_saved(app: Flask) -> None:
+    client = app.test_client()
+    _register(app, client)
+    assert 'data-fresh="1"' in client.get("/devices/native/sticky").get_data(as_text=True)
+    client.put("/devices/native/sticky/scene.json", json=SCENE)
+    assert 'data-fresh="0"' in client.get("/devices/native/sticky").get_data(as_text=True)
+
+
+def test_a_source_can_say_whether_something_is_going_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    going = native_routes._going_on
+    assert going({"ha": "x"}, "playing") is None  # asks no such thing
+    assert going({"on_states": ["playing", "paused"]}, "paused") is True
+    assert going({"on_states": ["playing", "paused"]}, "idle") is False
+    assert going({"off_states": ["off"]}, "cool") is True
+    assert going({"off_states": ["off"]}, None) is False  # no state at all is not "on"
+    assert going({"below": 20}, 12) is True and going({"below": 20}, 50) is False
+    assert going({"above": 0, "below": 100}, 100) is False
+    assert going({"above": 0}, "many") is False
+    # It lingers: true for a while after it stops, then false.
+    clock = [100.0]
+    monkeypatch.setattr(native_routes.time, "monotonic", lambda: clock[0])
+    rule = {"ha": "media_player.k", "on_states": ["playing"], "linger": 60}
+    assert going(rule, "playing") is True
+    clock[0] += 30
+    assert going(rule, "idle") is True
+    clock[0] += 31
+    assert going(rule, "idle") is False
+
+
+def test_a_logo_is_uploaded_and_stands_whole_on_its_ground(app: Flask) -> None:
+    import io
+
+    from PIL import Image
+
+    from app import native_pictures
+
+    client = app.test_client()
+    _register(app, client)
+    # A black disc on nothing: a logo with see-through around it.
+    logo = Image.new("RGBA", (40, 20), (0, 0, 0, 0))
+    for x in range(10, 30):
+        for y in range(5, 15):
+            logo.putpixel((x, y), (0, 0, 0, 255))
+    raw = io.BytesIO()
+    logo.save(raw, format="PNG")
+    assert client.post("/devices/native/sticky/upload", data={}).status_code == 400
+    bad = client.post(
+        "/devices/native/sticky/upload", data={"file": (io.BytesIO(b"not a picture"), "x.png")}
+    )
+    assert bad.status_code == 400
+    sent = client.post(
+        "/devices/native/sticky/upload", data={"file": (io.BytesIO(raw.getvalue()), "logo.png")}
+    )
+    name = sent.get_json()["file"]
+    device = app.config["DEVICE_REGISTRY"].get("sticky")
+    files = native_routes.assets_dir(device)
+    assert (files / name).exists()
+    source = {"picture": {"file": "../../" + name, "over": "#102030", "tint": "#FFB000"}}
+    assert native_pictures.picture_word(app, source) is not None
+    made = native_pictures.picture_bytes(app, source, 80, 80, 0, files)
+    assert made is not None and len(made) == 80 * 80 * 2
+
+    def pixel(x: int, y: int) -> int:
+        return made[2 * (y * 80 + x)] | (made[2 * (y * 80 + x) + 1] << 8)
+
+    def rgb565(r: int, g: int, b: int) -> int:
+        return ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3)
+
+    assert pixel(2, 2) == rgb565(0x10, 0x20, 0x30)  # its ground, not white
+    assert pixel(40, 40) == rgb565(0xFF, 0xB0, 0x00)  # its shape, in the tint
+    # On paper the ground is white and the shape black, whatever the page's colours.
+    paper = native_pictures.picture_bytes(app, source, 80, 80, 4, files)
+    assert paper is not None and paper[2 * 80 + 2] == 255 and paper[40 * 80 + 40] == 0
+    assert (
+        native_pictures.picture_bytes(app, {"picture": {"file": "none.png"}}, 80, 80, 0, files)
+        is None
+    )
+
+
+def test_a_control_panel_is_offered_and_listed_under_its_screen(app: Flask) -> None:
+    client = app.test_client()
+    _register(app, client)
+    device = app.config["DEVICE_REGISTRY"].get("sticky")
+    # A screen that cannot draw one, and has none: not offered, not listed.
+    listing = client.get("/pages").get_data(as_text=True)
+    assert 'value="native"' not in listing
+    assert "data-native-row" not in listing
+    # Its firmware says it can: it is offered on the create form.
+    app.config["NATIVE_HUB"].note_firmware("sticky", True, True)
+    listing = client.get("/pages").get_data(as_text=True)
+    assert 'value="native"' in listing
+    assert "data-native-row" not in listing
+    # Choosing it makes a panel for that screen and opens its editor.
+    made = client.post("/pages/new", data={"layout_kind": "native", "native_device": "sticky"})
+    assert made.status_code == 302
+    assert made.headers["Location"].endswith("/devices/native/sticky?panel=main")
+    assert client.post("/pages/new", data={"layout_kind": "native"}).status_code == 302
+    # With a scene saved it is listed under the screen, though no dashboard is.
+    client.put("/devices/native/sticky/scene.json", json=SCENE)
+    native_routes.set_device_enabled(device, True)
+    listing = client.get("/pages").get_data(as_text=True)
+    assert "data-native-row" in listing
+    assert "On the panel" in listing
+    # And none of it without the experiment.
+    app.config["SETTINGS_STORE"].patch_section("experiments", {"native_screens": False})
+    listing = client.get("/pages").get_data(as_text=True)
+    assert 'value="native"' not in listing
+    assert "data-native-row" not in listing
+
+
+def test_a_screen_has_as_many_control_panels_as_it_likes(app: Flask) -> None:
+    client = app.test_client()
+    token = _register(app, client)
+    device = app.config["DEVICE_REGISTRY"].get("sticky")
+    app.config["NATIVE_HUB"].note_firmware("sticky", True, True)
+    # The one from before there were several is the first, under its old file.
+    client.put("/devices/native/sticky/scene.json", json=SCENE)
+    assert native_routes.panels(device) == [{"id": "main", "name": "Control panel"}]
+    # Another, by name, from the create form.
+    made = client.post(
+        "/pages/new",
+        data={"layout_kind": "native", "native_device": "sticky", "name": "  Evening  lights "},
+    )
+    second = made.headers["Location"].rsplit("panel=", 1)[1]
+    assert second != "main"
+    assert [p["name"] for p in native_routes.panels(device)] == ["Control panel", "Evening lights"]
+    # It has a scene of its own, and saving it leaves the first alone.
+    other = json.loads(json.dumps(SCENE))
+    other["data"] = {"marker": "second"}
+    assert (
+        client.put(f"/devices/native/sticky/scene.json?panel={second}", json=other).status_code
+        == 200
+    )
+    assert native_routes.load_scene(device, second)["data"] == {"marker": "second"}
+    assert native_routes.load_scene(device, "main").get("data") != {"marker": "second"}
+    # The screen draws the first until told otherwise.
+    assert native_routes.active_panel(device) == "main"
+    assert native_routes.load_scene(device).get("data") != {"marker": "second"}
+    # Turned on from the second's editor, the second is the one it draws.
+    client.post(f"/devices/native/sticky/enabled.json?panel={second}", json={"enabled": True})
+    assert native_routes.active_panel(device) == second
+    assert native_routes.panel_shown(device, second)
+    assert not native_routes.panel_shown(device, "main")
+    got = client.get("/api/v1/device/sticky/native/scene", headers=token)
+    assert got.get_json()["data"] == {"marker": "second"}
+    # The screen is sent back to dashboards from the list, and its panels are kept.
+    stopped = client.post("/devices/native/sticky/dashboards", data={"return_to": "dashboards"})
+    assert stopped.status_code == 302
+    assert not native_routes.device_enabled(device)
+    assert len(native_routes.panels(device)) == 2
+    # Shown again from the list.
+    client.post(f"/devices/native/sticky/panels/{second}/show", data={"return_to": "dashboards"})
+    assert native_routes.panel_shown(device, second)
+    # It is renamed, from the editor and from the list.
+    renamed = client.post(f"/devices/native/sticky/panels/{second}/rename", json={"name": "Night"})
+    assert renamed.get_json() == {"ok": True, "name": "Night"}
+    back = client.post(
+        "/devices/native/sticky/panels/main/rename",
+        data={"name": "Day", "return_to": "dashboards"},
+    )
+    assert back.status_code == 302 and "opened=cp-sticky-main" in back.headers["Location"]
+    assert (
+        client.post("/devices/native/sticky/panels/main/rename", json={"name": " "}).status_code
+        == 400
+    )
+    listing = client.get("/pages").get_data(as_text=True)
+    assert listing.count("data-native-row") == 2
+    assert ">Day<" in listing and ">Night<" in listing
+    assert "thumb.png?panel=main" in listing
+    # A panel that is not there is not found.
+    assert client.get("/devices/native/sticky/scene.json?panel=nope").status_code == 404
+    # Deleting the one on the screen hands the screen to the next.
+    assert client.post(f"/devices/native/sticky/panels/{second}/delete").get_json() == {"ok": True}
+    assert native_routes.panels(device) == [{"id": "main", "name": "Day"}]
+    assert native_routes.active_panel(device) == "main"
+    assert native_routes.device_enabled(device)
+    # Deleting the last sends it back to dashboards.
+    client.post("/devices/native/sticky/panels/main/delete")
+    assert native_routes.panels(device) == []
+    assert not native_routes.device_enabled(device)
+
+
+def test_a_scene_can_say_what_the_device_s_buttons_do(app: Flask) -> None:
+    client = app.test_client()
+    _register(app, client)
+    scene = json.loads(json.dumps(SCENE))
+    scene["keys"] = {"left": {"page": "home"}, "right": False}
+    assert client.put("/devices/native/sticky/scene.json", json=scene).status_code == 200
+    device = app.config["DEVICE_REGISTRY"].get("sticky")
+    assert native_routes.load_scene(device)["keys"] == scene["keys"]
+    scene["keys"] = ["left"]
+    refused = client.put("/devices/native/sticky/scene.json", json=scene)
+    assert refused.status_code == 400 and "keys" in refused.get_json()["error"]
+
+
+def test_a_picture_sent_to_a_screen_drawing_a_panel_is_shown_over_it(app: Flask) -> None:
+    import io
+
+    from PIL import Image
+
+    client = app.test_client()
+    token = _register(app, client)
+    device = app.config["DEVICE_REGISTRY"].get("sticky")
+    scene = json.loads(json.dumps(SCENE))
+    scene["sent"] = {"for": 30, "close": "double"}
+    client.put("/devices/native/sticky/scene.json", json=scene)
+    buf = io.BytesIO()
+    Image.new("RGB", (40, 30), "red").save(buf, format="PNG")
+    with app.test_request_context():
+        # A screen that shows frames gets its picture as a frame, not this way.
+        assert not native_routes.show_sent(device, buf.getvalue())
+        native_routes.set_device_enabled(device, True)
+        assert not native_routes.show_sent(device, b"not a picture")
+        assert native_routes.show_sent(device, buf.getvalue())
+    # The device is handed its panel with the picture over it; the panel's own scene is as it was.
+    got = client.get("/api/v1/device/sticky/native/scene", headers=token).get_json()
+    alert = got["alerts"][-1]
+    assert alert["kind"] == "page" and alert["bare"] is True
+    assert alert["for"] == 30 and alert["close"] == "double"
+    assert alert["node"] == {"type": "image", "bind": "_sent", "frame": False}
+    assert got["data"]["_sent_on"] is True and "file" in got["sources"]["_sent"]["picture"]
+    assert "alerts" not in native_routes.load_scene(device)
+    picture = client.get(
+        "/api/v1/device/sticky/native/image/_sent?w=800&h=480&inks=4", headers=token
+    )
+    assert picture.status_code == 200 and len(picture.data) > 0
+    # Put away on the glass: the panel alone again.
+    closed = client.post(
+        "/api/v1/device/sticky/native/action",
+        headers=token,
+        json={"id": "_sent.close", "value": None},
+    )
+    assert closed.status_code == 200
+    got = client.get("/api/v1/device/sticky/native/scene", headers=token).get_json()
+    assert "alerts" not in got and "_sent" not in got.get("sources", {})
+    # Left alone, it goes when its time is up, counted from when the device first had it.
+    with app.test_request_context():
+        native_routes.show_sent(device, buf.getvalue())
+    assert not native_routes.sent_is_over(device)
+    client.get("/api/v1/device/sticky/native/scene", headers=token)
+    state = native_routes._state(device)
+    state["sent"]["shown"] -= 60
+    native_routes._write_state(device, state)
+    assert native_routes.sent_is_over(device)
+    assert "sent" not in native_routes._state(device)
+    # With no touch to close it and no time, it is given a time.
+    assert native_routes.sent_rules({"sent": {"for": 0, "close": "none"}}) == (60, "none")
+    assert native_routes.sent_rules({}) == (60, "tap")
+
+
+def test_the_send_page_reaches_a_screen_that_draws_a_panel(app: Flask) -> None:
+    import io
+
+    from PIL import Image
+
+    client = app.test_client()
+    _register(app, client)
+    device = app.config["DEVICE_REGISTRY"].get("sticky")
+    client.put("/devices/native/sticky/scene.json", json=SCENE)
+    native_routes.set_device_enabled(device, True)
+    buf = io.BytesIO()
+    Image.new("RGB", (64, 48), "blue").save(buf, format="PNG")
+    sent = client.post(
+        "/send/file",
+        data={"image": (io.BytesIO(buf.getvalue()), "blue.png"), "device_id": "sticky"},
+        content_type="multipart/form-data",
+    )
+    assert sent.status_code == 302
+    assert native_routes._state(device).get("sent", {}).get("file")
+
+
+def test_a_screen_s_panels_go_by_a_timetable(app: Flask) -> None:
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    client = app.test_client()
+    _register(app, client)
+    device = app.config["DEVICE_REGISTRY"].get("sticky")
+    app.config["NATIVE_HUB"].note_firmware("sticky", True, True)
+    client.put("/devices/native/sticky/scene.json", json=SCENE)
+    made = client.post(
+        "/pages/new", data={"layout_kind": "native", "native_device": "sticky", "name": "Evening"}
+    )
+    evening = made.headers["Location"].rsplit("panel=", 1)[1]
+    add = "/devices/native/sticky/timetable"
+    assert client.post(add, json={"at": "07:00", "show": "main"}).status_code == 200
+    assert (
+        client.post(add, json={"at": "18:30", "days": [0, 1, 2, 3, 4], "show": evening}).status_code
+        == 200
+    )
+    assert client.post(add, json={"at": "23:00", "show": "dashboards"}).status_code == 200
+    assert client.post(add, json={"at": "25:00", "show": "main"}).status_code == 400
+    assert client.post(add, json={"at": "08:00", "show": "nope"}).status_code == 400
+    assert [r["at"] for r in native_routes.timetable(device)] == ["07:00", "18:30", "23:00"]
+    zone = ZoneInfo("UTC")
+
+    def at(day: int, hh: int, mm: int) -> datetime:
+        return datetime(2026, 12, day, hh, mm, tzinfo=zone)  # the 7th is a Monday
+
+    # Nothing passes: nothing changes.
+    assert native_routes.timetable_tick(app, at(7, 6, 0), at(7, 6, 59)) == 0
+    assert not native_routes.device_enabled(device)
+    # Seven o'clock passes: the day panel, and the screen draws it.
+    assert native_routes.timetable_tick(app, at(7, 6, 59), at(7, 7, 0)) == 1
+    assert native_routes.panel_shown(device, "main")
+    # Chosen by hand in between, it stands.
+    native_routes.set_device_enabled(device, False)
+    assert native_routes.timetable_tick(app, at(7, 7, 0), at(7, 12, 0)) == 0
+    assert not native_routes.device_enabled(device)
+    # Monday evening: the evening panel.
+    assert native_routes.timetable_tick(app, at(7, 18, 29), at(7, 18, 31)) == 1
+    assert native_routes.panel_shown(device, evening)
+    # Eleven at night: back to dashboards, its panels kept.
+    assert native_routes.timetable_tick(app, at(7, 22, 59), at(7, 23, 0)) == 1
+    assert not native_routes.device_enabled(device)
+    # Saturday the 12th has no evening entry.
+    native_routes.show_panel(device, "main")
+    native_routes.set_device_enabled(device, True)
+    assert native_routes.timetable_tick(app, at(12, 18, 29), at(12, 18, 31)) == 0
+    assert native_routes.panel_shown(device, "main")
+    # It is listed under the display, and a time can be taken out from there.
+    listing = client.get("/pages").get_data(as_text=True)
+    assert "data-native-timetable" in listing and "weekdays" in listing and "18:30" in listing
+    first = native_routes.timetable(device)[0]["id"]
+    gone = client.post(
+        f"/devices/native/sticky/timetable/{first}/delete", data={"return_to": "dashboards"}
+    )
+    assert gone.status_code == 302 and len(native_routes.timetable(device)) == 2
+    # A deleted panel's times go with it.
+    client.post(f"/devices/native/sticky/panels/{evening}/delete")
+    assert [r["show"] for r in native_routes.timetable(device)] == ["dashboards"]
+
+
+def test_a_sent_picture_is_fitted_for_the_panel_as_the_send_page_says(app: Flask) -> None:
+    import io
+
+    from PIL import Image
+
+    from app.send_routes import _fitted_for_control_panel
+
+    # Left half red, right half blue, twice as wide as it is tall.
+    src = Image.new("RGB", (400, 200), "red")
+    src.paste(Image.new("RGB", (200, 200), "blue"), (200, 0))
+    buf = io.BytesIO()
+    src.save(buf, format="PNG")
+    raw = buf.getvalue()
+
+    def made(fit: str | None, framing: dict[str, float] | None = None) -> Image.Image:
+        out = _fitted_for_control_panel(raw, 200, 200, fit, None, framing)
+        return Image.open(io.BytesIO(out)).convert("RGB")
+
+    # Fit: all of it, with margins above and below.
+    fitted = made("fit")
+    assert fitted.size == (200, 200)
+    assert fitted.getpixel((100, 5)) == (255, 255, 255)
+    assert fitted.getpixel((20, 100))[0] > 200 and fitted.getpixel((180, 100))[2] > 200
+    # Fill: the middle, no margins.
+    filled = made("fill")
+    assert filled.getpixel((100, 5)) != (255, 255, 255)
+    assert filled.getpixel((20, 100))[0] > 200 and filled.getpixel((180, 100))[2] > 200
+    # Fill, dragged to the picture's left: all red.
+    left = made("fill", {"focus_x": 0.25, "focus_y": 0.5, "zoom": 1.0})
+    assert left.getpixel((20, 100))[0] > 200 and left.getpixel((180, 100))[0] > 200
+    # Stretch: both halves, squashed, no margins.
+    squashed = made("stretch")
+    assert squashed.getpixel((100, 5)) != (255, 255, 255)
+
+    # The Send page's own post: fill with a chosen part reaches the panel that way.
+    client = app.test_client()
+    _register(app, client)
+    device = app.config["DEVICE_REGISTRY"].get("sticky")
+    client.put("/devices/native/sticky/scene.json", json=SCENE)
+    native_routes.set_device_enabled(device, True)
+    client.post(
+        "/send/file",
+        data={
+            "image": (io.BytesIO(raw), "halves.png"),
+            "device_id": "sticky",
+            "fit": "fill",
+            "focus_x": "0.2",
+            "focus_y": "0.5",
+        },
+        content_type="multipart/form-data",
+    )
+    name = native_routes._state(device)["sent"]["file"]
+    kept = Image.open(native_routes.assets_dir(device) / name).convert("RGB")
+    assert kept.size == native_routes.sent_size(device) == (800, 480)
+    # Kept from its left edge, the red half reaches past the middle (x = 480);
+    # left in the middle it would end at 400.
+    assert kept.getpixel((440, 240))[0] > 200 and kept.getpixel((520, 240))[2] > 200
+
+
+def test_hold_for_on_the_send_page_is_how_long_it_stays_over_a_panel(app: Flask) -> None:
+    import io
+
+    from PIL import Image
+
+    client = app.test_client()
+    token = _register(app, client)
+    device = app.config["DEVICE_REGISTRY"].get("sticky")
+    client.put("/devices/native/sticky/scene.json", json=SCENE)
+    native_routes.set_device_enabled(device, True)
+    # A display drawing a control panel is offered "Hold for".
+    assert "data-in-lineup" in client.get("/send").get_data(as_text=True)
+    buf = io.BytesIO()
+    Image.new("RGB", (64, 48), "blue").save(buf, format="PNG")
+    client.post(
+        "/send/file",
+        data={
+            "image": (io.BytesIO(buf.getvalue()), "b.png"),
+            "device_id": "sticky",
+            "hold_minutes": "30",
+        },
+        content_type="multipart/form-data",
+    )
+    got = client.get("/api/v1/device/sticky/native/scene", headers=token).get_json()
+    assert got["alerts"][-1]["for"] == 30 * 60
+    # With none chosen it stays as long as the panel's scene says (a minute, usually).
+    client.post(
+        "/send/file",
+        data={"image": (io.BytesIO(buf.getvalue()), "b.png"), "device_id": "sticky"},
+        content_type="multipart/form-data",
+    )
+    got = client.get("/api/v1/device/sticky/native/scene", headers=token).get_json()
+    assert got["alerts"][-1]["for"] == 60

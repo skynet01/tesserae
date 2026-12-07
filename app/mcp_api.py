@@ -90,7 +90,7 @@ def _gate() -> Response | None:
         return _err(
             401,
             "unauthorized: present the MCP token as 'Authorization: Bearer <token>' "
-            "(generate one in Settings → System → MCP), or call from localhost.",
+            "(make one on the Agent page), or call from localhost.",
         )
     mcp_bridge.record_request(_settings(), request.headers.get("User-Agent", ""))
     g.mcp_started = time.monotonic()
@@ -1265,8 +1265,6 @@ def list_pages() -> Response:
             "elements": (len(p.canvas.els) if p.canvas else 0),
             "device_ids": list(p.device_ids),
             "created_by": p.created_by,
-            # Absent means the panels showing it keep their own wake interval.
-            "sleep_interval_s": p.sleep_interval_s,
         }
         for p in _pr._canvas_pages()
     ]
@@ -1452,9 +1450,6 @@ def get_canvas(page_id: str) -> Response:
         return _err(404, f"no canvas dashboard {page_id!r}")
     doc = _pr._as_doc(page).model_dump(mode="json")
     doc["rev"] = _pr._canvas_rev(page)
-    # Page-level, not part of the canvas document, but an agent that can set it
-    # through patch_canvas has to be able to read back what it set.
-    doc["sleep_interval_s"] = page.sleep_interval_s
     doc["updated_at"] = page.updated_at
     doc["updated_by"] = page.updated_by
     return jsonify(doc)
@@ -1811,16 +1806,16 @@ def delete_element(page_id: str, element_id: str) -> Response:
 
 @bp.patch("/pages/<page_id>/canvas")
 def patch_canvas(page_id: str) -> Response:
-    """Update document-level fields (name, size, appearance, wake cadence, config
-    inputs) without touching the elements. Body accepts any of
-    ``{name,w,h,theme,style,font,bg,bg_image,bg_fit,sleep_interval_s,inputs}``. Use
+    """Update document-level fields (name, size, appearance, config inputs)
+    without touching the elements. Body accepts any of
+    ``{name,w,h,theme,style,font,bg,bg_image,bg_fit,inputs}``. Use
     ``set_canvas`` / element endpoints for ``els``. Supports ``?base_rev=``.
 
-    ``sleep_interval_s`` is how often a panel showing this dashboard should wake
-    to collect a new frame, in seconds, or ``null`` to leave the device's own
-    interval in charge. A dashboard that only changes once a day says so here
-    rather than having every panel that shows it reconfigured (#144); the server
-    clamps to what the device kind's firmware accepts.
+    ``sleep_interval_s`` was accepted here from #144 until #629. How often a
+    display wakes is set on the display now, so the key is accepted and
+    ignored, whatever its value: an older tesserae-mcp, or an agent working
+    from an older description, gets its other fields applied rather than an
+    error. It is no longer returned by ``get_canvas`` or ``list_pages``.
 
     ``inputs`` replaces the dashboard's declared config surface wholesale, so an
     agent that has just placed the elements can declare what the finished
@@ -1844,14 +1839,6 @@ def patch_canvas(page_id: str) -> Response:
     for field in ("theme", "style", "font", "bg", "bg_image", "bg_fit"):
         if field in body and isinstance(body[field], str):
             setattr(layout, field, body[field])
-    if "sleep_interval_s" in body:
-        raw = body["sleep_interval_s"]
-        if raw is None:
-            page.sleep_interval_s = None
-        elif isinstance(raw, int) and not isinstance(raw, bool) and 1 <= raw <= 604800:
-            page.sleep_interval_s = raw
-        else:
-            return _err(422, "sleep_interval_s must be null, or 1..604800 seconds")
     if "inputs" in body:
         if not isinstance(body["inputs"], list):
             return _err(400, "inputs must be a list")
@@ -2814,7 +2801,7 @@ def mcp_list_decks() -> Response:
 def mcp_create_deck() -> Response:
     """Create / replace a deck. Body is a full Deck object
     (``{id, name, device_ids, pages:[{page_id, links:[{target_page_id, button|zone}]}],
-    entry_page_id?, refresh_interval_minutes?}``).
+    entry_page_id?, refresh_interval_minutes?, render_on_request?}``).
 
     When the submitted pages carry NO links at all (the common agent
     flow: name + page set, no hand-built graph), the graph is derived
@@ -2849,15 +2836,16 @@ def mcp_create_deck() -> Response:
             current_app.config["PAGE_STORE"].list(), [p.page_id for p in deck.pages]
         )
         if any(p.links for p in derived):
-            refresh_by_id = {p.page_id: p.refresh_interval_minutes for p in deck.pages}
+            ready_by_id = {
+                p.page_id: {
+                    "refresh_interval_minutes": p.refresh_interval_minutes,
+                    "render_on_request": p.render_on_request,
+                }
+                for p in deck.pages
+            }
             deck = deck.model_copy(
                 update={
-                    "pages": [
-                        p.model_copy(
-                            update={"refresh_interval_minutes": refresh_by_id.get(p.page_id)}
-                        )
-                        for p in derived
-                    ]
+                    "pages": [p.model_copy(update=ready_by_id.get(p.page_id, {})) for p in derived]
                 }
             )
     apply_consent(deck.device_ids, deck.page_ids, consent)
@@ -2934,6 +2922,18 @@ def _native_device(device_id: str) -> Any:
     return device
 
 
+def _native_panel(device: Any, asked: Any) -> Any:
+    """The control panel a call names, or the one the screen draws when it
+    names none; a Response when the device has no such panel."""
+    from app import native_routes
+
+    if not asked:
+        return native_routes.active_panel(device)
+    if not isinstance(asked, str) or not native_routes.has_panel(device, asked):
+        return _err(404, f"{device.id} has no control panel {asked!r}")
+    return asked
+
+
 @bp.get("/native/guide")
 def native_guide() -> Response:
     """The native scene format: nodes, values, sources and actions."""
@@ -2949,11 +2949,18 @@ def native_scene_get(device_id: str) -> Response:
     device = _native_device(device_id)
     if isinstance(device, Response):
         return device
+    panel_id = _native_panel(device, request.args.get("panel"))
+    if isinstance(panel_id, Response):
+        return panel_id
     return jsonify(
         {
-            "scene": native_routes.load_scene(device),
+            "scene": native_routes.load_scene(device, panel_id),
             "enabled": native_routes.device_enabled(device),
             "firmware": native_routes._hub().firmware(device.id),
+            # Every control panel this screen has, and which one it draws.
+            "panel": panel_id,
+            "panels": native_routes.panels(device),
+            "shown": native_routes.active_panel(device),
         }
     )
 
@@ -2966,20 +2973,75 @@ def native_scene_put(device_id: str) -> Response:
     device = _native_device(device_id)
     if isinstance(device, Response):
         return device
-    doc = (request.get_json(silent=True) or {}).get("scene")
+    body = request.get_json(silent=True) or {}
+    doc = body.get("scene")
     problem = native_routes.scene_problem(doc)
     if problem or not isinstance(doc, dict):
         return _err(422, problem or "the scene must be a JSON object")
-    native_routes.save_scene(device, doc)
+    # "new_panel": a name, makes another control panel and saves the scene as
+    # that one; "panel": an id, saves over that one; neither, the one shown.
+    if isinstance(body.get("new_panel"), str) and body["new_panel"].strip():
+        panel_id = native_routes.add_panel(device, body["new_panel"])
+    else:
+        panel_id = _native_panel(device, body.get("panel"))
+        if isinstance(panel_id, Response):
+            return panel_id
+    app_obj: Flask = current_app._get_current_object()  # type: ignore[attr-defined]
+    touches = native_routes.apply_touches(app_obj, device, doc)
+    native_routes.save_scene(device, doc, panel_id)
+    # An agent that builds a page can also put it on the glass: the device
+    # leaves its dashboards for it at its next check-in, and draws this panel.
+    enabled = body.get("enabled")
+    if isinstance(enabled, bool):
+        if enabled:
+            native_routes.show_panel(device, panel_id)
+        native_routes.set_device_enabled(device, enabled)
     hub = native_routes._hub()
-    hub.publish(device.id, "scene", {})
+    if native_routes.active_panel(device) == panel_id:
+        hub.publish(device.id, "scene", {})
     return jsonify(
         {
             "ok": True,
+            "panel": panel_id,
+            "shown": native_routes.active_panel(device),
             "connected": hub.connected(device.id),
             "enabled": native_routes.device_enabled(device),
+            "hold_pages_made_for": touches["given"],
         }
     )
+
+
+@bp.post("/native/<device_id>/preview.png")
+def native_scene_preview(device_id: str) -> Response:
+    """A picture of a native scene as the device would draw it: the saved one,
+    or the one in the body before it is saved."""
+    from app import native_routes
+
+    device = _native_device(device_id)
+    if isinstance(device, Response):
+        return device
+    body = request.get_json(silent=True) or {}
+    scene = body.get("scene")
+    if scene is None:
+        panel_id = _native_panel(device, body.get("panel"))
+        if isinstance(panel_id, Response):
+            return panel_id
+        scene = native_routes.load_scene(device, panel_id)
+    problem = native_routes.scene_problem(scene)
+    if problem or not isinstance(scene, dict):
+        return _err(422, problem or "the scene must be a JSON object")
+    glass = body.get("glass") if body.get("glass") in ("lcd", "ink4", "ink2") else None
+    try:
+        page = int(body.get("page") or 0)
+    except (TypeError, ValueError):
+        page = 0
+    app_obj = current_app._get_current_object()  # type: ignore[attr-defined]
+    try:
+        png = native_routes.render_preview(app_obj, device, scene, page=page, glass=glass)
+    except Exception as exc:
+        current_app.logger.info("native: preview of %s failed", device.id, exc_info=True)
+        return _err(502, f"the preview could not be rendered: {type(exc).__name__}")
+    return current_app.response_class(png, mimetype="image/png")
 
 
 def register(app: Flask) -> None:

@@ -28,6 +28,12 @@ const PAPER = "#FCFBF7";
 const RED_LIGHT_BG = "#C24F2C";
 const RED_DARK_BG = "#E0663F";
 const LUM_THRESHOLD = 0.42;
+// Bar heights on offer (``bar_height``). app/page_routes.py sizes the
+// auto-managed status bar cell from the same table; keep the two in step.
+const BAR_HEIGHTS = { normal: 48, compact: 36, slim: 24 };
+// Widths of the vertical bar (``bar_width``), the same table as
+// STATUS_BAR_WIDTHS in app/page_routes.py.
+const BAR_WIDTHS = { normal: 72, compact: 56, slim: 40 };
 
 export default function render(shadow, ctx) {
   const t = withPluralForms(ctx?.t, ctx?.locale || "en");
@@ -54,22 +60,105 @@ function paint(shadow, data, state) {
   const red = isLight ? RED_LIGHT_BG : RED_DARK_BG;
   const mode = data.mode === "block" ? "block" : "bar";
   const chipMode = normaliseChipMode(data.chipMode);
+  const barHeight = barHeightPx(data.bar_height);
+  // #639: the bar as a column down one side, and the bar drawn over the
+  // dashboard. Both belong to the thin bar; a block is a cell like any other.
+  const vertical = mode === "bar" && String(data.orientation || "").toLowerCase() === "vertical";
+  const side = String(data.bar_side || "").toLowerCase() === "right" ? "right" : "left";
+  const overlay = mode === "bar" && data.overlay === true;
+  const look = {
+    barHeight,
+    barWidth: barWidthPx(data.bar_width),
+    vertical,
+    side,
+    overlay,
+  };
   const chips = buildChips(data, state);
+  const identity = identityHtml(data, chipMode, state.t);
   // The <link> pulls Phosphor bold (font-face + .ph-bold rules) into
   // the shadow root; class selectors don't pierce the shadow boundary
   // so without it every <i class="ph-bold ph-..."> would render as a
   // bare square. Matches the pattern the weather widgets use.
   shadow.innerHTML = `
     <link rel="stylesheet" href="/static/style/spectra-widgets.css">
-    ${styles(bg, fg, red, mode)}
-    <div class="frame" data-mode="${mode}" data-chipmode="${chipMode}">
-      ${identityHtml(data, chipMode, state.t)}
-      <span class="rule" aria-hidden="true"></span>
+    ${styles(bg, fg, red, look)}
+    <div class="frame" data-mode="${mode}" data-chipmode="${chipMode}"
+         data-orient="${vertical ? "vertical" : "horizontal"}"${vertical ? ` data-side="${side}"` : ""}${overlay ? " data-overlay" : ""}>
+      ${identity}
+      ${identity ? `<span class="rule" aria-hidden="true"></span>` : ""}
       <div class="chips" role="list">
         ${chips.map((c) => chipHtml(c, chipMode)).join("")}
       </div>
     </div>
   `;
+  if (vertical) watchColumn(shadow, state);
+}
+
+function barWidthPx(value) {
+  return BAR_WIDTHS[String(value || "normal").toLowerCase()] || BAR_WIDTHS.normal;
+}
+
+// A column has two ways to run out of room that a row does not: a value
+// wider than the column, and more chips than the panel is tall. Neither
+// is left half-drawn. A value that does not fit is dropped and its icon
+// stands alone (the Wi-Fi and battery icons carry their level); when the
+// stack is too tall the rotated title goes first, then the dashboard's
+// icon, then chips from the end, so the first ones (time, temperature,
+// battery) are the ones that stay. The chips are what the bar is for.
+// Measured, not guessed: the widths depend on the font and the locale.
+function fitColumn(shadow) {
+  if (!shadow || typeof shadow.querySelector !== "function") return;
+  const frame = shadow.querySelector('.frame[data-orient="vertical"]');
+  if (!frame || typeof frame.querySelectorAll !== "function") return;
+  const chips = frame.querySelector(".chips");
+  if (!chips) return;
+  const stacks = Array.from(
+    frame.querySelectorAll(".chip:not(.environment-chip), .environment-metric"),
+  );
+  const groups = Array.from(frame.querySelectorAll(".environment-chip"));
+  frame.removeAttribute("data-untitled");
+  frame.removeAttribute("data-anonymous");
+  for (const el of [...stacks, ...groups]) {
+    el.removeAttribute("data-textless");
+    el.removeAttribute("data-dropped");
+  }
+  for (const el of stacks) {
+    const value = el.querySelector(".chip-value");
+    if (!value || !el.querySelector("i")) continue;
+    if (value.scrollWidth > value.clientWidth + 1) el.setAttribute("data-textless", "");
+  }
+  const tooTall = () => chips.scrollHeight > chips.clientHeight + 1;
+  if (tooTall()) frame.setAttribute("data-untitled", "");
+  if (tooTall()) frame.setAttribute("data-anonymous", "");
+  for (let i = stacks.length - 1; i > 0 && tooTall(); i--) {
+    stacks[i].setAttribute("data-dropped", "");
+  }
+  for (const group of groups) {
+    if (!group.querySelector(".environment-metric:not([data-dropped])")) {
+      group.setAttribute("data-dropped", "");
+    }
+  }
+}
+
+// Fit now, and again whenever the answer can change: the icon font or the
+// text font arriving, or the cell being resized under the widget (the
+// editor drags a line without re-rendering).
+function watchColumn(shadow, state) {
+  const fit = () => fitColumn(shadow);
+  fit();
+  if (state.columnObserver) state.columnObserver.disconnect();
+  state.columnObserver = null;
+  if (typeof shadow.querySelector !== "function") return;
+  const frame = shadow.querySelector(".frame");
+  const sheet = shadow.querySelector("link");
+  if (sheet && typeof sheet.addEventListener === "function") sheet.addEventListener("load", fit);
+  if (typeof document === "object" && document.fonts && document.fonts.ready) {
+    document.fonts.ready.then(fit).catch(() => {});
+  }
+  if (frame && typeof ResizeObserver === "function") {
+    state.columnObserver = new ResizeObserver(fit);
+    state.columnObserver.observe(frame);
+  }
 }
 
 function normaliseChipMode(value) {
@@ -77,9 +166,20 @@ function normaliseChipMode(value) {
   return v === "icon-only" || v === "text-only" ? v : "icon-text";
 }
 
+function barHeightPx(value) {
+  return BAR_HEIGHTS[String(value || "normal").toLowerCase()] || BAR_HEIGHTS.normal;
+}
+
+// The identity follows the Style like every chip does: Icon only draws the
+// icon without the title, Text only the title without the icon (#638).
+// ``show_identity`` off drops both, leaving the bar to the chips (#639).
+// Returns "" when nothing is left to draw, so no empty box holds a gap.
 function identityHtml(data, chipMode, t) {
+  if (data.show_identity === false) return "";
   const name = String(data.dashboardName || data.page_name || t("dashboard", "Dashboard")).trim();
   const iconEnabled = data.leadingIcon !== false && chipMode !== "text-only";
+  const nameEnabled = chipMode !== "icon-only";
+  if (!iconEnabled && !nameEnabled) return "";
   // Inherit the dashboard's page-level icon (Settings → dashboard icon
   // picker) when available. ``page_icon`` arrives without the ``ph-``
   // prefix (the page-store strips it on write), so prepend it back
@@ -90,10 +190,13 @@ function identityHtml(data, chipMode, t) {
   const iconHtml = iconEnabled
     ? `<i class="ph-bold ${iconClass} leading-icon" aria-hidden="true"></i>`
     : "";
+  const nameHtml = nameEnabled ? `<span class="name">${escapeHtml(name)}</span>` : "";
+  // Without the title drawn, the icon alone still names the dashboard.
+  const label = nameEnabled ? "" : ` role="img" aria-label="${escapeHtml(name)}"`;
   return `
-    <div class="identity">
+    <div class="identity"${label}>
       ${iconHtml}
-      <span class="name">${escapeHtml(name)}</span>
+      ${nameHtml}
     </div>
   `;
 }
@@ -478,7 +581,14 @@ function escapeHtml(s) {
 // mid-DPR e-ink panel can legibly rasterise, never larger than the
 // design values from the handoff.
 
-function styles(bg, fg, red, mode) {
+function styles(bg, fg, red, look) {
+  const { barHeight, barWidth, vertical, side, overlay } = look;
+  // The rule under a short bar thins with it; never below the 2 px floor.
+  const barRule = (vertical ? barWidth < 72 : barHeight < 48) ? 2 : 3;
+  // The edge of a column that faces the dashboard: where its rule goes.
+  const inner = side === "right" ? "left" : "right";
+  const V = '.frame[data-mode="bar"][data-orient="vertical"]';
+  const O = '.frame[data-mode="bar"][data-overlay]';
   return `
     <style>
       :host {
@@ -486,7 +596,7 @@ function styles(bg, fg, red, mode) {
         width: 100%;
         height: 100%;
         color: ${fg};
-        background: ${bg};
+        background: ${overlay ? "transparent" : bg};
         font-family: "Space Grotesk", var(--font-family, system-ui, sans-serif);
         font-weight: 600;
         letter-spacing: 0;
@@ -500,12 +610,12 @@ function styles(bg, fg, red, mode) {
         align-items: center;
         color: ${fg};
       }
-      /* Bar mode. clamp height to 48 px minimum so it never collapses
-         when a user drops it into a very short cell. */
+      /* Bar mode. Hold the chosen bar height as a minimum so it never
+         collapses when a user drops it into a very short cell. */
       .frame[data-mode="bar"] {
-        min-height: 48px;
+        min-height: ${barHeight}px;
         padding: 0 clamp(14px, 4cqh, 22px);
-        border-bottom: 3px solid ${fg};
+        border-bottom: ${barRule}px solid ${fg};
         gap: clamp(10px, 4cqh, 18px);
       }
       .frame[data-mode="block"] {
@@ -653,6 +763,115 @@ function styles(bg, fg, red, mode) {
         .frame[data-mode="bar"] .identity { max-width: 34%; }
         .frame[data-mode="bar"] .chips { gap: 8px; }
       }
+      /* Vertical bar (#639): a column down one side. Every chip is an
+         icon over its value, upright, so nothing has to be read
+         sideways but the title. Sizes follow the column's width (cqw)
+         the way the row's follow its height. ------------------------ */
+      ${V} {
+        flex-direction: column;
+        align-items: stretch;
+        min-height: 0;
+        min-width: ${barWidth}px;
+        padding: clamp(5px, 10cqw, 9px) clamp(2px, 5cqw, 5px);
+        border-bottom: 0;
+        border-${inner}: ${barRule}px solid ${fg};
+        gap: clamp(5px, 10cqw, 9px);
+        overflow: hidden;
+      }
+      ${V} .identity {
+        flex: 0 0 auto;
+        flex-direction: column;
+        max-width: none;
+        gap: clamp(4px, 8cqw, 8px);
+      }
+      ${V} .leading-icon { font-size: clamp(16px, 40cqw, 30px); }
+      /* The title runs down the column: rotated for Latin text, upright
+         for scripts written top to bottom. */
+      ${V} .name {
+        writing-mode: vertical-rl;
+        font-size: clamp(11px, 21cqw, 16px);
+        line-height: 1.15;
+        min-height: 0;
+      }
+      ${V}[data-untitled] .name { display: none; }
+      ${V}[data-anonymous] .identity,
+      ${V}[data-anonymous] .rule { display: none; }
+      ${V} .rule {
+        display: block;
+        flex: 0 0 auto;
+        height: 0;
+        border-top: 2px solid ${fg};
+        margin: 0 clamp(4px, 14cqw, 12px);
+      }
+      ${V} .chips {
+        flex-direction: column;
+        justify-content: flex-start;
+        align-items: stretch;
+        gap: clamp(6px, 13cqw, 12px);
+      }
+      ${V} .chip,
+      ${V} .environment-metric {
+        flex-direction: column;
+        align-items: center;
+        gap: 1px;
+        min-width: 0;
+      }
+      ${V} .environment-chip { gap: clamp(6px, 13cqw, 12px); }
+      ${V} .chip-icon i,
+      ${V} .environment-metric i { font-size: clamp(14px, 36cqw, 26px); }
+      ${V} .chip-text {
+        flex-direction: column;
+        align-items: center;
+        gap: 0;
+        max-width: 100%;
+        min-width: 0;
+      }
+      ${V} .chip-value {
+        display: block;
+        max-width: 100%;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        font-size: clamp(11px, 21cqw, 15px);
+        line-height: 1.15;
+      }
+      /* "available" under an update chip: the badge dot on the icon says
+         it in a column; only the text-only style has no dot to lean on. */
+      ${V} .chip-sub { display: none; }
+      ${V}[data-chipmode="text-only"] .chip-sub {
+        display: block;
+        max-width: 100%;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        font-size: clamp(10px, 17cqw, 12px);
+      }
+      ${V} .environment-separator { display: none; }
+      ${V} [data-textless] .chip-text,
+      ${V} .environment-metric[data-textless] .chip-value { display: none; }
+      ${V} [data-dropped] { display: none; }
+      /* Overlay (#639): drawn over the dashboard. The bar shrinks to a
+         plate around its contents, in the corner where the chips already
+         sit, and the rest of the strip is see-through. The plate is the
+         solid background colour with a rule in the text colour on the
+         sides that face the picture, so it parts from a dark image and a
+         light one alike, and survives a 1-bit panel: no translucency,
+         no gradient, nothing for the dither to chew. ------------------ */
+      ${O} { background: ${bg}; }
+      ${O}[data-orient="horizontal"] {
+        width: fit-content;
+        max-width: 100%;
+        height: ${barHeight}px;
+        min-height: 0;
+        margin-inline-start: auto;
+        border-inline-start: ${barRule}px solid ${fg};
+      }
+      ${O}[data-orient="horizontal"] .identity { max-width: 40cqw; }
+      ${O}[data-orient="horizontal"] .chips { flex: 0 1 auto; }
+      ${O}[data-orient="vertical"] {
+        height: fit-content;
+        max-height: 100%;
+        border-bottom: ${barRule}px solid ${fg};
+      }
+      ${O}[data-orient="vertical"] .chips { flex: 0 1 auto; }
     </style>
   `;
 }

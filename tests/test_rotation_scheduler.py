@@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from app.scheduler import Scheduler, compute_current_step
+from app.scheduler import Scheduler, compute_current_step, compute_step_window
 from app.state.rotation_model import Rotation, RotationStep
 from app.state.rotation_store import RotationStore
 from app.state.schedule_store import ScheduleStore
@@ -844,14 +844,14 @@ def test_multi_step_transitions_still_respect_min_hold(tmp_path: Path) -> None:
 
 
 def test_min_hold_resumes_on_a_boundary_not_mid_window(tmp_path: Path) -> None:
-    """A held transition must resume on the next dwell boundary that
-    clears the hold. It used to fire the moment the hold lapsed, which
+    """After a fire that was not on the grid the rotation carries on at the
+    dwell boundaries. It used to fire the moment the hold lapsed, which
     re-anchored the gate to that off-grid moment; with the 5/5 default
-    pairing of dwell and min-hold, one off-grid fire (restart / enable /
-    manual play) re-paced the rotation permanently and it ran out of
-    phase with the anchor the Lineups card predicts from (#167)."""
+    pairing of dwell and min-hold, one off-grid fire (Fire now on a lineup
+    the clock had not sent yet) re-paced the rotation permanently and it
+    ran out of phase with the anchor the Lineups card predicts from (#167)."""
     scheduler, _push_manager, _s, _S = _selffire_harness(tmp_path, dwells=[("a", 5), ("b", 5)])
-    # Off-grid first fire, as a restart at 12:23 would produce.
+    # Off-grid first fire, with no window on record: Fire now at 12:23.
     scheduler._fire_rotation(
         scheduler._rotation_store.all()[0], 0, datetime(2026, 6, 15, 12, 23, tzinfo=UTC)
     )
@@ -863,11 +863,75 @@ def test_min_hold_resumes_on_a_boundary_not_mid_window(tmp_path: Path) -> None:
             fires.append(now.strftime("%H:%M"))
             scheduler._fire_rotation(rot, idx, now)
         now += timedelta(seconds=30)
-    # 12:25 is only 2 minutes after the off-grid fire, so the hold skips
-    # it; from the first boundary that clears the hold the rotation is
-    # back on the anchor grid and stays there. Before the fix this ran
-    # 12:28 / 12:33 / 12:38, permanently 2 minutes behind the card.
-    assert fires == ["12:30", "12:35", "12:40", "12:45"]
+    # The fire belongs to the window it landed in, [12:20, 12:25), so the
+    # 12:25 boundary clears the hold and the rotation is on the anchor grid
+    # from there. Measured from the click instead, 12:25 was inside the hold
+    # and dropped, which passed B over: A stayed up until 12:35 (#632).
+    # Before #167 this ran 12:28 / 12:33 / 12:38, permanently off the card.
+    assert fires == ["12:25", "12:30", "12:35", "12:40", "12:45"]
+
+
+def test_a_hold_longer_than_the_dwell_still_shows_every_step(tmp_path: Path) -> None:
+    """Three-minute steps under the default five-minute hold, through the
+    tick (#632). A step shorter than the hold takes the hold as its length,
+    so the steps go in turn, five minutes each. Gating three-minute windows
+    instead showed only the first of two steps, and the first and third of
+    four."""
+
+    def sends(names: list[str], minutes: int) -> list[tuple[str, str]]:
+        scheduler, push_manager, _s, _S = _selffire_harness(
+            tmp_path, dwells=[(name, 3) for name in names]
+        )
+        out: list[tuple[str, str]] = []
+        now = datetime(2026, 6, 15, 0, 0, 7, tzinfo=UTC)
+        end = now + timedelta(minutes=minutes)
+        while now < end:
+            push_manager.push.reset_mock()
+            scheduler._tick_once(now)
+            for call in push_manager.push.call_args_list:
+                out.append((now.strftime("%H:%M"), call[0][0]))
+            now += timedelta(seconds=30)
+        return out
+
+    assert sends(["a", "b"], 16) == [
+        ("00:00", "a"),
+        ("00:05", "b"),
+        ("00:10", "a"),
+        ("00:15", "b"),
+    ]
+    assert sends(["a", "b", "c", "d"], 21) == [
+        ("00:00", "a"),
+        ("00:05", "b"),
+        ("00:10", "c"),
+        ("00:15", "d"),
+        ("00:20", "a"),
+    ]
+
+
+def test_the_grid_is_laid_out_from_the_longer_of_dwell_and_hold() -> None:
+    """``compute_step_window`` is the one place the grid comes from."""
+    rot = _rot(steps=_steps(("a", 3), ("b", 8), ("c", 3))).model_copy(
+        update={"min_hold_minutes": 5}
+    )
+    assert [rot.step_minutes(i) for i in range(3)] == [5, 8, 5]
+    assert rot.paced_cycle_minutes == 18 and rot.cycle_minutes == 14
+
+    def at(minute: int) -> tuple[int, int]:
+        state = compute_step_window(rot, datetime(2026, 6, 15, 0, minute, tzinfo=UTC), UTC)
+        assert state is not None
+        return state.step_index, state.next_transition_at.minute
+
+    assert [at(m) for m in (0, 4, 5, 12, 13, 17, 18)] == [
+        (0, 5), (0, 5), (1, 13), (1, 13), (2, 18), (2, 18), (0, 23),
+    ]  # fmt: skip
+    # Priority mode and a single step keep the dwell: nothing is taken in turn.
+    assert rot.model_copy(update={"mode": "priority"}).step_minutes(0) == 3
+    assert _rot(steps=_steps(("a", 3))).step_minutes(0) == 3
+    # A manual play of step c starts it at the click; a then follows after
+    # c's paced length.
+    forced = (datetime(2026, 6, 15, 0, 1, tzinfo=UTC), 2)
+    state = compute_step_window(rot, datetime(2026, 6, 15, 0, 2, tzinfo=UTC), UTC, forced=forced)
+    assert state is not None and state.step_index == 2 and state.next_transition_at.minute == 6
 
 
 def test_fire_excludes_manually_held_devices(tmp_path: Path) -> None:

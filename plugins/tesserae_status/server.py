@@ -264,6 +264,13 @@ def fetch(
         "page_name": str(ctx.get("page_name") or ""),
         "page_icon": str(ctx.get("page_icon") or ""),
         "leadingIcon": _bool("leadingIcon", True),
+        "show_identity": _bool("show_identity", True),
+        "bar_height": str(options.get("bar_height") or "normal"),
+        # #639: a column down one side, and the bar drawn over the dashboard.
+        "orientation": str(options.get("orientation") or "horizontal"),
+        "bar_side": str(options.get("bar_side") or "left"),
+        "bar_width": str(options.get("bar_width") or "normal"),
+        "overlay": _bool("overlay", False),
         "panelBg": str(options.get("panelBg") or "#1B1A16"),
         "time_format": str(options.get("time_format") or "24h"),
         "units": str(options.get("units") or "metric"),
