@@ -1194,7 +1194,14 @@
     if (kind() !== "cycle" || ranked() || st.steps.length < 2) return st.steps.map(() => false);
     const w = window_();
     const span = st.when.mode === "between" && w.e > w.s ? w.e - w.s : DAY_MIN - w.s;
-    return R.outOfTime(st.steps.map(shownOf), span, st.steps.map(hasConditions));
+    const days = [0, 1, 2, 3, 4, 5, 6].filter((i) => st.when.days[i]);
+    const needs = st.steps.map((s, i) => {
+      const conds = condsOf(s);
+      if (!conds.length) return hasConditions(s) ? [`dashboard ${i}`] : [];
+      if (R.alwaysPasses(conds, st.when.start, st.when.end, days)) return [];
+      return conds.map((c) => JSON.stringify([c.source_kind, c.source_id, c.operator, c.value]));
+    });
+    return R.outOfTime(st.steps.map(shownOf), span, needs);
   }
   const neverCount = () => {
     const late = lateSteps();

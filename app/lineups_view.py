@@ -173,6 +173,8 @@ class StepInput:
     #: its conditions pass whenever the lineup runs (``app.lineup_reach``): in a
     #: priority lineup nothing after it can show
     always: bool = False
+    #: its conditions, one string each, to see when two dashboards share them
+    conditions: tuple[str, ...] = ()
     #: the first of its conditions that fails right now, as what is not so
     #: ("Printer status is not running"); a time window as its minutes instead
     cond_fail: str = ""
@@ -3473,7 +3475,14 @@ def _lineup_view(
         blockers([st.always or not st.conditional for st in lineup.steps]) if ranked else [-1] * n
     )
     late = (
-        out_of_time(_dwells(lineup), win[1] - win[0], [st.conditional for st in lineup.steps])
+        out_of_time(
+            _dwells(lineup),
+            win[1] - win[0],
+            [
+                () if st.always or not st.conditional else st.conditions or (f"dashboard {i}",)
+                for i, st in enumerate(lineup.steps)
+            ],
+        )
         if loops and not ranked and win is not None
         else [False] * n
     )

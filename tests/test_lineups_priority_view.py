@@ -128,16 +128,28 @@ def test_a_dashboard_whose_turn_comes_after_the_end_never_shows() -> None:
 
 
 @pytest.mark.parametrize(
-    "minutes, window, skips, want",
+    "minutes, window, conditions, want",
     [
-        ([45, 45, 45], 15, [False] * 3, [False, True, True]),
-        ([30, 30, 30], 60, [False] * 3, [False, False, True]),
+        ([45, 45, 45], 15, ["", "", ""], [False, True, True]),
+        ([30, 30, 30], 60, ["", "", ""], [False, False, True]),
         # The second one's conditions can fail: its turn then goes to the third.
-        ([30, 30, 30, 30], 60, [False, True, False, False], [False, False, False, True]),
+        ([30, 30, 30, 30], 60, ["", "a", "", ""], [False, False, False, True]),
+        # All need the same, so when the first can't show neither can the rest.
+        ([45, 45, 45], 15, ["a", "a", "ab"], [False, True, True]),
+        ([45, 45, 45], 15, ["ab", "a", "c"], [False, False, False]),
     ],
 )
-def test_out_of_time(minutes: list[int], window: int, skips: list[bool], want: list[bool]) -> None:
-    assert out_of_time(minutes, window, skips) == want
+def test_out_of_time(
+    minutes: list[int], window: int, conditions: list[str], want: list[bool]
+) -> None:
+    assert out_of_time(minutes, window, conditions) == want
+
+
+def test_dashboards_that_share_a_condition_are_marked_too() -> None:
+    home = {"conditional": True, "conditions": ('["ha_entity", "person.x", "==", "home"]',)}
+    steps = tuple(StepInput(x, 45, **home) for x in ("a", "b", "c"))  # type: ignore[arg-type]
+    d = _show(_cycle("short", *steps, start="09:30", end="09:45"))
+    assert [s.never for s in d.lineups[0].steps] == [False, True, True]
 
 
 def test_a_frame_is_only_kept_while_nothing_else_runs() -> None:
@@ -174,7 +186,8 @@ def test_the_pages_own_preview_follows_the_same_rules() -> None:
         priority=9,
     )
     d = _show(NEWS, ART, clock_, push, twin, maybe)
-    minutes, window, skips = [30, 30, 30, 30], 60, [False, True, False, False]
+    minutes, window = [45, 45, 45, 45], 60
+    conditions = [["a"], ["b"], ["a", "b"], ["c"]]
     out = subprocess.run(
         ["node", str(HERE / "lineups_priority_check.mjs"), "static/lineups_render.js"],
         input=json.dumps(
@@ -182,7 +195,7 @@ def test_the_pages_own_preview_follows_the_same_rules() -> None:
                 "display": d.to_dict(),
                 "weekday": NOW.weekday(),
                 "minute": NOW.hour * 60 + NOW.minute,
-                "late": {"minutes": minutes, "window": window, "skips": skips},
+                "late": {"minutes": minutes, "window": window, "conditions": conditions},
             }
         ),
         capture_output=True,
@@ -205,4 +218,4 @@ def test_the_pages_own_preview_follows_the_same_rules() -> None:
         sorted((s.lineup_id, s.start_min, s.end_min) for s in day.segments if s.kind == "hold")
         for day in d.week
     ]
-    assert got["late"] == out_of_time(minutes, window, skips)
+    assert got["late"] == out_of_time(minutes, window, conditions)

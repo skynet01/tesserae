@@ -21,6 +21,6 @@ process.stdout.write(
         .filter((s) => s.kind === "hold")
         .map((s) => [s.lineup_id, s.start_min, s.end_min])
     ),
-    late: R.outOfTime(late.minutes, late.window, late.skips),
+    late: R.outOfTime(late.minutes, late.window, late.conditions),
   })
 );

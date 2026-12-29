@@ -495,15 +495,18 @@
     return always.map((_, i) => (first >= 0 && i > first ? first : -1));
   }
   // Per dashboard of a lineup shown in turn, whether its turn comes only after
-  // the window (minutes) has ended. Mirrors out_of_time in app/lineup_reach.py.
-  function outOfTime(minutes, window, skips) {
-    const out = [];
-    let start = 0;
-    minutes.forEach((length, i) => {
-      out.push(start >= window && (out[i - 1] || !skips[i - 1]));
-      start += length;
-    });
-    return out;
+  // the window (minutes) has ended. Mirrors out_of_time in app/lineup_reach.py:
+  // one whose conditions fail gives its turn to the next that passes, so a late
+  // one may still show unless one before it needs nothing the late one doesn't.
+  function outOfTime(minutes, window, conditions) {
+    let total = 0;
+    const starts = minutes.map((m) => (total += m) - m);
+    const last = Math.max(0, starts.filter((s) => s < window).length - 1);
+    return starts.map(
+      (s, i) =>
+        s >= window &&
+        conditions.slice(last, i).some((needs) => needs.every((c) => conditions[i].includes(c)))
+    );
   }
   const lateTitle = (end) => `The lineup ends at ${clock(end, true)}, before its turn.`;
   const ordinalOf = (n) =>

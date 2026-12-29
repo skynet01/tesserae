@@ -18,7 +18,7 @@ lineup editor's unsaved order); change both together.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Collection, Iterable, Sequence
 from typing import Any
 
 DAY_MIN = 24 * 60
@@ -86,14 +86,20 @@ def blockers(always: Sequence[bool]) -> list[int]:
     return [first if first >= 0 and i > first else -1 for i in range(len(always))]
 
 
-def out_of_time(minutes: Sequence[int], window: int, skips: Sequence[bool]) -> list[bool]:
+def out_of_time(
+    minutes: Sequence[int], window: int, conditions: Sequence[Collection[str]]
+) -> list[bool]:
     """For each dashboard of a lineup shown in turn, whether its turn comes only
     after the lineup's ``window`` (in minutes) has ended. ``minutes`` is how long
-    each stays up. One whose conditions can fail (``skips``) gives its turn to
-    the next, so what follows it may still show."""
-    out: list[bool] = []
-    start = 0
-    for i, length in enumerate(minutes):
-        out.append(start >= window and (out[-1] or not skips[i - 1]))
-        start += length
-    return out
+    each stays up, ``conditions`` what each needs (none when it always passes).
+
+    A dashboard whose conditions fail gives its turn to the next that passes, so
+    a late one may still show, unless one before it needs nothing the late one
+    doesn't: then whenever the late one could show, the earlier one does."""
+    starts = [sum(minutes[:i]) for i in range(len(minutes))]
+    last = max((i for i, start in enumerate(starts) if start < window), default=0)
+    needs = [set(c) for c in conditions]
+    return [
+        start >= window and any(needs[k] <= needs[i] for k in range(last, i))
+        for i, start in enumerate(starts)
+    ]
