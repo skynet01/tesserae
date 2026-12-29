@@ -8,6 +8,16 @@ The screen reports your touch; Tesserae runs the action on the server.
 
 For a page the screen draws itself, so a tap answers at once, see [Control panels](control-panels.md).
 
+## Button label size
+
+Select a button on a freeform canvas and set **Label px** to a size up to
+200 pixels. Resizing the button keeps the text size fixed. Long labels
+end in an ellipsis, and a short box can clip a tall label.
+
+At zero the usual device or page font applies. With a custom size, Tesserae
+paints the button into the image. The tap action still works, but a bound
+button shows its state on the next render and loses immediate device feedback.
+
 ## Requirements
 
 1. A touchscreen. The Seeed reTerminal E1003 is the reference device.
@@ -75,6 +85,23 @@ A slider uses the end of your drag to set the action's `{value}`.
 It follows the selected axis; vertical sliders increase upward.
 Drag and release to set a light's brightness.
 
+### A slider that follows a light
+
+The canvas editor's **Slider** element has an **Entity** field, which is where the slider reads its position from.
+
+- `ha:light.desk` reads the light's brightness, scaled to the slider's **Min** and **Max**.
+  With 0 and 100 the slider shows per cent. It sits at **Min** while the light is off.
+- A fan (`ha:fan.study`), a cover (`ha:cover.blind`) and a media player (`ha:media_player.lounge`) work the same way,
+  reading the fan's percentage, the cover's position and the player's volume.
+- For anything else, name the number to read: `ha:climate.den:attributes.temperature`.
+  An attribute read this way is not scaled, so set **Min** and **Max** to the attribute's own range.
+
+The slider follows the entity when it is changed somewhere else.
+
+**Entity** only says what the slider shows. What a drag does is its action.
+For a light, with **Min** 0 and **Max** 100, choose **Make this a slider** after filling in **Entity**:
+the action is filled in as `light.turn_on` on that light with `{"brightness_pct": "{value}"}`.
+
 ### The action types
 
 | Action | What it does |
@@ -115,6 +142,21 @@ Reference those names from HTML or a DOM built by JavaScript:
 `@name` refers to the element's Actions map.
 The action stays in validated settings; the markup holds only its name.
 Elements added by JavaScript after the first paint work too.
+
+On a protocol v2 display, a tap or swipe normally inverts the target briefly.
+If the action can leave the picture unchanged, add `data-touch-feedback="none"`
+to that target to skip the inversion while the action runs.
+
+```html
+<button data-on-tap="@toggle" data-touch-feedback="none">Lights</button>
+```
+
+The same attribute works on interactive widget markup. Other targets keep
+their usual feedback. Sliders and controls drawn by the firmware are unaffected.
+
+If you only change the attribute, the image may stay identical and the display
+may keep its cached controls. After rendering the updated page, use **Resend**
+in **History** once to fetch the new controls.
 
 ## Verifying it works
 

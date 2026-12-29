@@ -28,6 +28,7 @@ mypy --strict applies to this module, see pyproject.toml.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from flask import Blueprint, Flask, current_app, flash, redirect, request, url_for
@@ -41,6 +42,7 @@ bp = Blueprint("whats_new", __name__, url_prefix="/whats-new")
 
 SEEN_KEY = "whats_new_seen"
 OFF_KEY = "whats_new_off"
+SURVEY_VERSION = "0.583.0"
 
 # ``?whats-new=1`` on any admin page raises the newest release's entries
 # again, whatever has been seen. Settings, System links to it.
@@ -76,6 +78,365 @@ class Entry:
 
 # Newest release first; within a release, in the order they are shown.
 ENTRIES: tuple[Entry, ...] = (
+    Entry(
+        version="0.584.0",
+        key="tess-local",
+        tag="Tess",
+        title="Connect Tess to a local model",
+        body=(
+            "Chat and draft dashboards with a model running on your own computer. "
+            "Connect Ollama, LM Studio, llama.cpp or a compatible server, "
+            "choose a model and select Test chat."
+        ),
+        where="Tess settings → Chat provider → Local model",
+        image="tess-local.svg",
+        alt="Tess connected to a local model server with Ollama selected.",
+        endpoint="agent_page.index",
+        link="Open Tess",
+    ),
+    Entry(
+        version="0.584.0",
+        key="solid-inks",
+        tag="Displays",
+        title="Check each ink on your display",
+        body=(
+            "Palette swatches and solid fills now skip tone adjustments and dithering. "
+            "Each bar shows a single ink. Use the grayscale ramp or a photo to see "
+            "how your calibration settings affect an image."
+        ),
+        where="Displays → Calibrate → Colour test patterns",
+        image="solid-inks.svg",
+        alt="Six solid bars of black, white, yellow, red, blue and green on an e-paper display.",
+    ),
+    Entry(
+        version="0.583.0",
+        key="new-year",
+        tag="Happy New Year!",
+        title="A massive thank you",
+        body=(
+            "Whether you’ve put Tesserae on your kitchen wall, shared a dashboard, "
+            "reported a bug or helped someone get their first display working, thank you. "
+            "Seeing what you build is my favourite part of working on Tesserae. "
+            "Happy New Year to you and yours!"
+        ),
+        where="— Kayden",
+        image="new-year.svg",
+        alt="Happy New Year! Fireworks light up the city and the water below.",
+    ),
+    Entry(
+        version="0.583.0",
+        key="tess-canvas",
+        tag="Dashboards",
+        title="Design a dashboard with Tess",
+        body=(
+            "Describe the display you want or start with an illustrated example. "
+            "Open a copy in Canvas to move the elements and change the sample data. "
+            "You can explore the designs without an API key."
+        ),
+        where="Tess → Explore e-ink designs → Open a copy in Canvas",
+        image="agent.svg",
+        alt="A request for a kitchen dashboard beside an example with weather and an agenda.",
+        endpoint="agent_page.index",
+        link="Open Tess",
+    ),
+    Entry(
+        version="0.582.0",
+        key="widget-copy",
+        tag="Dashboards",
+        title="Copy a widget into an empty cell",
+        body=(
+            "Choose a widget you’ve already set up. The copy fits the new cell. "
+            "Change its settings or point it at a different room without affecting the original."
+        ),
+        where="Dashboard editor → Empty cell → Copy from this dashboard",
+        image="widget-copy.svg",
+        alt="A temperature widget copied from a wide dashboard cell into a smaller one.",
+        endpoint="pages.library",
+        link="Open Dashboards",
+    ),
+    Entry(
+        version="0.582.0",
+        key="lineup-choice",
+        tag="Lineups",
+        title="Choose which lineup takes a turn",
+        body=(
+            "Give overlapping lineups different priorities. The higher number wins when "
+            "both sends are due together. In Home Assistant, use Lineup override to pick "
+            "one lineup for a display until you switch back to automatic."
+        ),
+        where="Lineups → Priority, or Home Assistant → Your display → Lineup override",
+        image="lineup-choice.svg",
+        alt="Two lineups are due at 8 am. The commute lineup wins with priority 5 over priority 1.",
+        endpoint="decks.index",
+        link="Open Lineups",
+    ),
+    Entry(
+        version="0.582.0",
+        key="gtfs-saved",
+        tag="Transit",
+        title="Save a stop once and reuse it",
+        body=(
+            "Give each stop a nickname, choose a direction and add your walking time. "
+            "Pick the stops you need on each dashboard or use every saved stop on that feed."
+        ),
+        where="Widgets → GTFS / GTFS-RT → GTFS Stop Finder",
+        image="gtfs-saved.svg",
+        alt="Saved transit stops called Home and Office along the same route.",
+    ),
+    Entry(
+        version="0.582.0",
+        key="gallery-pair",
+        tag="Photos",
+        title="Show two portraits side by side",
+        body=(
+            "Split view pairs portraits in a wide cell or stacks two landscapes in a tall one. "
+            "A photo that already fits the cell stays on its own."
+        ),
+        where="Picture, Gallery → Orientation → Split view",
+        image="gallery-pair.svg",
+        alt="Two portrait photos of mountains and a sunny beach sharing one wide display.",
+    ),
+    Entry(
+        version="0.581.0",
+        key="studio-room",
+        tag="Home Assistant",
+        title="Drag a whole room onto your panel",
+        body=(
+            "Choose a Home Assistant area and drag Create page onto the screen. "
+            "You’ll see the layout before you drop it. To make pages for all your "
+            "areas at once, clear the search, select All entities and choose Build home."
+        ),
+        where="Dashboards → New dashboard → Control panel. Enable Native screens in Settings → System → Features first.",
+        image="studio-room.svg",
+        alt="A Living room group becomes four linked controls for a lamp, the blinds, a speaker and the temperature.",
+        endpoint="pages.index",
+        link="Open Dashboards",
+    ),
+    Entry(
+        version="0.581.0",
+        key="studio-snap",
+        tag="Control panels",
+        title="See where a new tile will fit",
+        body=(
+            "Drag a wide music player to the edge of a row. It snaps inside the grid "
+            "and shows which tiles will move to make space. Drop an entity directly "
+            "onto a bound tile to review a replacement."
+        ),
+        where="Control panel editor → Screen settings → Auto-arrange tiles.",
+        image="studio-snap.svg",
+        alt="The music player takes two spaces on the right as a power reading moves to the next row.",
+    ),
+    Entry(
+        version="0.581.0",
+        key="studio-copy",
+        tag="Control panels",
+        title="Reuse a group of controls",
+        body=(
+            "Shift-click several tiles to move them together with the arrow keys. "
+            "Copy them to another page and change which devices they control. "
+            "The originals stay connected to their own devices."
+        ),
+        where="Right-click the selection to copy. On the next page, choose Paste tiles.",
+        image="studio-copy.svg",
+        alt="A selected pair of light and fan tiles is copied from Bedroom to Guest room.",
+    ),
+    Entry(
+        version="0.581.0",
+        key="studio-fit",
+        tag="Displays",
+        title="Fit a panel to another screen",
+        body=(
+            "Try a different screen size in the browser without changing your layout. "
+            "When you’re ready, Fit to screen rearranges this page and puts extra "
+            "tiles on new pages. One undo brings the original layout back."
+        ),
+        where="Control panel editor → Preview as, then Screen settings → Fit to screen.",
+        image="studio-fit.svg",
+        alt="The same controls arranged across a landscape screen and stacked on a portrait screen.",
+    ),
+    Entry(
+        version="0.581.0",
+        key="studio-hold",
+        tag="Browser preview",
+        title="Hold a tile for more controls",
+        body=(
+            "In Try panel, hold a dimmable light or tap its bottom handle to open "
+            "a centred window. Adjust brightness and, if the light supports them, "
+            "colour and warmth. Older display firmware can show these controls on a separate page."
+        ),
+        where="Control panel editor → Try panel. Tap outside the window to close it.",
+        image="studio-hold.svg",
+        alt="A window over a dimmed panel shows a reading lamp at 65 percent brightness with a warmth slider.",
+    ),
+    Entry(
+        version="0.580.0",
+        key="trmnl-button",
+        tag="Displays",
+        title="The TRMNL button goes to the next dashboard",
+        body=(
+            "A press on the button of a TRMNL display pointed at this server "
+            "goes on to the next dashboard in its lineup. It used to bring the "
+            "same one back. The Dashboards page also shows how often a TRMNL "
+            "wakes, from its Refresh rate, and warns when a dashboard is sent "
+            "more often than that."
+        ),
+        where="The button on a TRMNL display, and Dashboards.",
+        image="trmnl-button.svg",
+        alt="A press on the button of a TRMNL display moves it from the Morning dashboard to the next one, Weather.",
+    ),
+    Entry(
+        version="0.580.0",
+        key="history-time",
+        tag="Widgets",
+        title="History charts keep the real time",
+        body=(
+            "The Home Assistant, History chart spaces its points by when they "
+            "were taken. A long stretch with no change, such as a night with no "
+            "solar production, is drawn flat at its real width, up to the "
+            "present. It used to be squeezed down to nothing."
+        ),
+        where="The Home Assistant, History widget.",
+        image="history-time.svg",
+        alt="A solar history chart rises through the day and then runs flat and wide through the night, instead of squeezing the night to nothing.",
+    ),
+    Entry(
+        version="0.580.0",
+        key="quiet-planned",
+        tag="Displays",
+        title="Quiet hours cover the next wake too",
+        body=(
+            "Sleep through quiet hours also holds back a wake that would land "
+            "inside quiet hours. A display that sleeps a day at a time, with "
+            "Sunday quiet all day, used to be told on Saturday to come back on "
+            "Sunday. It now comes back on Monday."
+        ),
+        where="Sleep through quiet hours, on the display's page.",
+        image="quiet-planned.svg",
+        alt="A week of daily wakes where the wake that would land on a quiet Sunday is skipped and the display comes back on Monday.",
+    ),
+    Entry(
+        version="0.580.0",
+        key="lineup-fresh",
+        tag="Send",
+        title="A lineup draws each dashboard at its turn",
+        body=(
+            "A lineup with Ready for button presses off draws each dashboard "
+            "again when its turn comes. It used to keep showing the first "
+            "picture it drew. A battery display that wakes on the clock also "
+            "wakes once, not twice, when the lineup changes at the same moment."
+        ),
+        where="A lineup's Ready for button presses setting.",
+        image="lineup-fresh.svg",
+        alt="A lineup of three dashboards taking turns, each drawn again when its turn comes, with the current one marked as drawn just now.",
+    ),
+    Entry(
+        version="0.580.0",
+        key="firmware-mark",
+        tag="Status bar",
+        title="The firmware mark is about this display",
+        body=(
+            "The firmware mark on the status bar shows only when the display "
+            "the bar is sent to has a firmware update waiting. It used to show "
+            "on every display whenever any one of them was behind."
+        ),
+        where="The status bar on a display.",
+        image="firmware-mark.svg",
+        alt="Two displays with status bars: the one on the newest firmware shows no mark, and the one on older firmware shows the firmware mark.",
+    ),
+    Entry(
+        version="0.579.0",
+        key="sticky-greys",
+        tag="Experimental",
+        title="The Sticky keeps its greys",
+        body=(
+            "A control panel on a reTerminal Sticky with the later display "
+            "controller is printed in four greys, and stays that way when one "
+            "part changes. It used to be cut to black and white there. Small "
+            "changes are also quicker on every Sticky. Needs firmware 1.74.0."
+        ),
+        where="A control panel on a reTerminal Sticky.",
+        image="sticky-greys.svg",
+        alt="A small paper screen that was black and white keeps its four greys, with only the changed tile redrawn.",
+    ),
+    Entry(
+        version="0.579.0",
+        key="agent-tokens",
+        tag="Agent",
+        title="A token for each computer",
+        body=(
+            "The Agent page keeps a list of tokens, each with a name, when it "
+            "was made and when it was last used. Add one for a second computer "
+            "without touching the first, show one again to copy it, and revoke "
+            "one while the others go on working. The token you have is listed "
+            "as First token."
+        ),
+        where="Agent, under Access.",
+        image="agent-tokens.svg",
+        alt="The Agent page lists a token for each computer, each with its own Revoke button, and a button to add another.",
+        endpoint="agent_page.index",
+        link="Open the Agent page",
+    ),
+    Entry(
+        version="0.579.0",
+        key="slider-light",
+        tag="Dashboards",
+        title="A slider follows its light",
+        body=(
+            "A slider on a dashboard whose Entity is a light shows the light's "
+            "brightness and moves when the light is changed somewhere else. It "
+            "used to sit at 0. A fan, a cover and a media player work the same "
+            "way, with their speed, position and volume."
+        ),
+        where="A slider's Entity, in the dashboard editor.",
+        image="slider-light.svg",
+        alt="A slider on a dashboard bound to a lamp sits at 60 per cent, the brightness of the lamp.",
+    ),
+    Entry(
+        version="0.579.0",
+        key="colour-wheel",
+        tag="Experimental",
+        title="A colour wheel, and a bar that counts as you drag",
+        body=(
+            "A control panel can have a round colour wheel for a light's hue "
+            "and saturation. A level bar can move its number while the finger "
+            "drags and send once on release, and rest while a separate switch "
+            "is off. A playback bar can write its times under it. On a screen "
+            "these need firmware 1.74.0."
+        ),
+        where="Ask an agent, or Scene JSON in a control panel's editor.",
+        image="colour-wheel.svg",
+        alt="A colour wheel on a touch screen with a finger choosing a colour, beside a brightness bar whose number follows the finger.",
+    ),
+    Entry(
+        version="0.579.0",
+        key="ha-language",
+        tag="Widgets",
+        title="Home Assistant dashboards in your language",
+        body=(
+            "The Home Assistant, Dashboard widget has a Language option. Pick "
+            "one and the states, dates and built-in card text are captured in "
+            "it, with numbers and dates to match, whatever language the "
+            "token's user has saved."
+        ),
+        where="Language, under Advanced in the widget's options.",
+        image="ha-language.svg",
+        alt="A Home Assistant dashboard captured for a paper screen in German, chosen from a Language list.",
+    ),
+    Entry(
+        version="0.579.0",
+        key="opendisplay-tone",
+        tag="Displays",
+        title="Contrast and saturation for OpenDisplay tags",
+        body=(
+            "A tag sent through Home Assistant with Colour conversion set to "
+            "Tesserae has Contrast and Saturation under Tone, and takes its "
+            "palette profile's settings from the Calibrate page. A tag you "
+            "have not touched is sent the same picture as before."
+        ),
+        where="Tone, on the tag's page.",
+        image="opendisplay-tone.svg",
+        alt="A small colour tag showing a picture, beside Contrast and Saturation sliders under Tone.",
+    ),
     Entry(
         version="0.551.0",
         key="d1001-ota",
@@ -608,13 +969,44 @@ def setting() -> Response:
     return redirect(url_for("auth.settings_area", area="system") + "#whats-new")
 
 
-def template_context(entries: list[Entry], current: str) -> dict[str, Any] | None:
+def _survey_eligible(display_count: int) -> bool:
+    """Keep the age and display count out of the invitation."""
+    if display_count >= 2:
+        return True
+
+    from app import install_id, sponsor_prompt
+
+    root = current_app.config.get("DATA_ROOT")
+    meta = install_id.read_metadata(Path(root)) if root else None
+    return sponsor_prompt.install_age_days((meta or {}).get("created_at", "")) > 60
+
+
+def template_context(
+    entries: list[Entry], current: str, *, display_count: int = 0
+) -> dict[str, Any] | None:
     """The dialog's data for the base template, or None for no dialog. Its
     title names the running version: entries from more than one release can
     be pending at once, and that is the version the operator updated to."""
     if not entries:
         return None
-    return {"entries": entries, "version": current}
+    from app import sponsor_prompt
+
+    context: dict[str, Any] = {"entries": entries, "version": current, "show_survey": False}
+    try:
+        settings = _settings().get_section("app")
+        context["support_dismissed"] = bool(settings.get(sponsor_prompt.DISMISSED_KEY))
+        # Tie this invitation to one release. The existing seen marker also
+        # suppresses it on manual reopens and on later upgrades.
+        if (
+            any(e.version == SURVEY_VERSION for e in entries)
+            and not settings.get(OFF_KEY)
+            and is_strictly_newer(SURVEY_VERSION, str(settings.get(SEEN_KEY) or "0.0.0"))
+        ):
+            context["show_survey"] = _survey_eligible(display_count)
+    except (OSError, ValueError, OverflowError, TypeError):
+        # Optional metadata should never prevent the admin page from opening.
+        pass
+    return context
 
 
 def register(app: Flask) -> None:

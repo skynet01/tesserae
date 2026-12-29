@@ -45,6 +45,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import uuid
 from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import asdict, dataclass, field, replace
@@ -54,6 +55,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from app.device_loader import DeviceRegistry
 from app.device_preview import retained_device_preview, write_device_preview
+from app.device_service import PICPAK_CHROMA_KINDS
 from app.dither_regions import has_nearest_region, regions_from_page, renderer_takes_regions
 from app.http_headers import header_summary, split_user_agent
 from app.image_upload import orient_for_panel
@@ -662,6 +664,8 @@ class PushManager:
         # doesn't leave the Kindle staring at a placeholder until the
         # next scheduled push lands.
         self._latest_renders_path = self._renders_dir.parent / "latest_renders.json"
+        # Keep the source PNG and fit across mode switches and swatch sends.
+        self._picpak_sources: dict[str, tuple[str, str]] = {}
         self._latest_renders: dict[str, dict[str, Any]] = self._load_latest_renders()
         # Speculative composition cache (issue #49 linger). ``prewarm_page``
         # captures the compositions a touch session is likely to ask for
@@ -885,6 +889,7 @@ class PushManager:
         """
         with self._lock:
             had = self._latest_renders.pop(device_id, None) is not None
+            had = self._picpak_sources.pop(device_id, None) is not None or had
             self._previous_renders.pop(device_id, None)
             self._deck_renders.pop(device_id, None)
             self._album_renders.pop(device_id, None)
@@ -999,6 +1004,11 @@ class PushManager:
             if previous is not None and key in previous:
                 replacement[key] = previous[key]
         self._retire_live_locked(device_id, str(replacement.get("digest") or ""))
+        if replacement.get("picpak_swatches"):
+            if source := self.picpak_source(device_id):
+                self._picpak_sources[device_id] = source
+        else:
+            self._picpak_sources.pop(device_id, None)
         self._latest_renders[device_id] = replacement
         # Any parked diverted render is now behind the live frame;
         # promoting it later would revert the panel (#271). The promote
@@ -1051,6 +1061,31 @@ class PushManager:
 
     # -- deck pre-render cache (Decks feature) ---------------------------
 
+    def picpak_source(self, device_id: str) -> tuple[str, str] | None:
+        """Return the original composition digest and fit for Chroma calibration."""
+        latest = self.latest_render_for(device_id) or {}
+        if not latest.get("picpak_swatches") and (digest := latest.get("composition_digest")):
+            return digest, latest.get("picpak_fit", "fit")
+        return self._picpak_sources.get(device_id)
+
+    def invalidate_picpak(self, device_id: str, *, format_changed: bool) -> None:
+        """Discard stale queued renders without scheduling a new image."""
+        with self._lock:
+            self._deck_renders.pop(device_id, None)
+            self._album_renders.pop(device_id, None)
+            self._held_renders.pop(device_id, None)
+            self._previous_renders.pop(device_id, None)
+            if format_changed and device_id in self._latest_renders:
+                if source := self.picpak_source(device_id):
+                    self._picpak_sources[device_id] = source
+                del self._latest_renders[device_id]
+                self._save_latest_renders()
+
+    def repaint_picpak(self, device_id: str) -> None:
+        """Re-encode the live image after a device-side mode or capability change."""
+        self.invalidate_picpak(device_id, format_changed=False)
+        self.invalidate_and_repaint(device_id)
+
     def invalidate_and_repaint(self, device_id: str, *, reencode: bool = True) -> bool:
         """Drop a device's latest render (see :meth:`invalidate_latest_render`)
         and repaint it in the background through its current renderer.
@@ -1065,6 +1100,11 @@ class PushManager:
         passes ``reencode=False``. Returns True when a repaint was started."""
         with self._lock:
             entry = dict(self._latest_renders.get(device_id) or {})
+            if entry.get("picpak_swatches"):
+                # Never send a calibration chart as a normal photograph.
+                entry = {}
+                if source := self._picpak_sources.get(device_id):
+                    entry = {"composition_digest": source[0], "picpak_fit": source[1]}
         # Marked from before the latest render goes until the repaint is
         # done, so nothing reads "no render, nothing coming" in between.
         self._mark_rendering({device_id}, +1)
@@ -1101,6 +1141,7 @@ class PushManager:
                         comp_path.read_bytes(),
                         source_label="format change",
                         device_id=device_id,
+                        fit=entry.get("picpak_fit"),
                         source="resend",
                     )
             except Exception:
@@ -1356,7 +1397,13 @@ class PushManager:
     # -- offline-album frame cache (frame-cache collections, #177) -------
 
     def warm_album_frame(
-        self, frame_id: str, device_id: str, image_bytes: bytes, *, fit: str
+        self,
+        frame_id: str,
+        device_id: str,
+        image_bytes: bytes,
+        *,
+        fit: str,
+        source_stamp: str | None = None,
     ) -> bool:
         """Render one album image for a device into the pre-render cache WITHOUT
         changing the frame the device is currently serving. ``frame_id`` is the
@@ -1389,6 +1436,9 @@ class PushManager:
             info = stamp.get(device_id)
             if info is None:
                 return False
+            if source_stamp is not None:
+                info = dict(info)
+                info["source_stamp"] = source_stamp
             self._album_renders.setdefault(device_id, {})[frame_id] = info
         return True
 
@@ -1998,6 +2048,18 @@ class PushManager:
         for device_id, entry in raw.items():
             if not isinstance(entry, dict):
                 continue
+            # A source can survive a mode switch without a deliverable frame.
+            source = entry.pop("picpak_source", None)
+            if (
+                isinstance(source, list)
+                and len(source) == 2
+                and isinstance(source[0], str)
+                and re.fullmatch(r"[0-9a-f]{16}", source[0])
+                and isinstance(source[1], str)
+                and source[1] in _IMAGE_FIT_MODES
+                and (self._renders_dir / f"{source[0]}.png").is_file()
+            ):
+                self._picpak_sources[str(device_id)] = (source[0], source[1])
             filename = entry.get("filename")
             if not isinstance(filename, str):
                 continue
@@ -2017,7 +2079,10 @@ class PushManager:
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
             tmp = path.with_suffix(path.suffix + ".tmp")
-            tmp.write_text(json.dumps(self._latest_renders, indent=2), encoding="utf-8")
+            records = dict(self._latest_renders)
+            for device_id, source in self._picpak_sources.items():
+                records[device_id] = dict(records.get(device_id, {}), picpak_source=source)
+            tmp.write_text(json.dumps(records, indent=2), encoding="utf-8")
             tmp.replace(path)
         except OSError:
             logger.exception("latest_renders: failed to persist to %s", path)
@@ -2315,6 +2380,8 @@ class PushManager:
         framing: dict[str, float] | None = None,
         page_id: str | None = None,
         lock_timeout_s: float | None = None,
+        native_palette_test: bool = False,
+        picpak_test: dict[str, Any] | None = None,
     ) -> PushResult:
         """Hand arbitrary image bytes to every renderer.
 
@@ -2347,6 +2414,9 @@ class PushManager:
         on the live-render entry so the touch-v3 spec and the post-action
         reconcile can find the page behind the frame; without it the
         frame is an anonymous image and the spec comes back empty.
+
+        ``native_palette_test`` sends nominal swatches or a solid fill
+        without applying the very calibration being measured.
 
         ``lock_timeout_s`` (optional): give up with ``status="busy"`` when
         the render lock stays held longer than this. Omitted, wait for it
@@ -2382,6 +2452,8 @@ class PushManager:
                     rotate=rotate,
                     force_publish=force_publish,
                     framing=framing,
+                    native_palette_test=native_palette_test,
+                    picpak_test=picpak_test,
                 )
             finally:
                 self._lock.release()
@@ -2707,7 +2779,7 @@ class PushManager:
         Companion preview. Deleting them while a frame is live breaks device
         fetches, phone thumbnails, or touch-region resolution.
         """
-        live: set[str] = set()
+        live = {digest for digest, _ in list(self._picpak_sources.values())}
         # Shallow copy: callers may or may not hold self._lock.
         entries = list(self._latest_renders.values())
         # Grace-window entries stay lookupable for ~60 s after being
@@ -3107,6 +3179,8 @@ class PushManager:
         force_client_refetch: bool = False,
         framing: dict[str, float] | None = None,
         page_id: str | None = None,
+        native_palette_test: bool = False,
+        picpak_test: dict[str, Any] | None = None,
     ) -> PushResult:
         """Shared tail end of push_image / push_webpage / republish."""
         started = started if started is not None else time.monotonic()
@@ -3136,6 +3210,8 @@ class PushManager:
             force_client_refetch=force_client_refetch,
             framing=framing,
             page_id=page_id,
+            native_palette_test=native_palette_test,
+            picpak_test=picpak_test,
         )
 
     def _fan_out(
@@ -3158,6 +3234,8 @@ class PushManager:
         page_id: str | None = None,
         waited: tuple[float, int] = (0.0, 0),
         image_warning: str | None = None,
+        native_palette_test: bool = False,
+        picpak_test: dict[str, Any] | None = None,
     ) -> PushResult:
         """Common fanout: thumbnail + per-renderer transform / publish / log.
 
@@ -3248,7 +3326,15 @@ class PushManager:
             # Resolve settings up front so the skip signature sees the same
             # inputs the render would (gamut, calibration, saturation, …).
             # Reused by _publish_artifact below, so no double resolution.
-            render_settings = self._resolve_render_settings(renderer, image_fit=image_fit)
+            render_settings = self._resolve_render_settings(
+                renderer, image_fit=image_fit, native_palette_test=native_palette_test
+            )
+            if picpak_test is not None:
+                if "_picpak_chroma" not in render_settings:
+                    return self._log_failure(
+                        source=source, target=target, error="Chroma 16 unavailable"
+                    )
+                render_settings["_picpak_chroma"] = picpak_test
             # Per-cell dither map (issue #86) only reaches the server-side
             # quantise renderers (the .bin family, the CircuitPython indexed
             # files, and the TRMNL PNG and Kaleido renderers, #601). pi_png
@@ -3301,6 +3387,14 @@ class PushManager:
                 # field unchanged; the digest / filename / renderer_id
                 # already point at the correct artefact.
                 last["timestamp"] = time.time()
+                # The Flat cells are not part of every renderer's signature
+                # (see above), so the same frame can come back with a
+                # different map; a sender that reduces the frame itself
+                # reads it from here (#782).
+                if dither_regions is not None:
+                    last["dither_regions"] = dither_regions
+                else:
+                    last.pop("dither_regions", None)
                 self._save_latest_renders()
                 self._event_log.record(
                     type="renderer",
@@ -3374,6 +3468,19 @@ class PushManager:
                     # no rotation and no deck (a directly-pushed page).
                     "page_id": page_id,
                 }
+                if picpak_test and picpak_test.get("swatches"):
+                    render_info["picpak_swatches"] = True
+                if image_fit in _IMAGE_FIT_MODES and self._devices is not None:
+                    device = self._devices.devices.get(renderer.device)
+                    if device is not None and device.kind_of in PICPAK_CHROMA_KINDS:
+                        render_info["picpak_fit"] = image_fit
+                if dither_regions is not None:
+                    # The cells set to Flat, in composition pixels, for a
+                    # sender that reduces the composition itself (an
+                    # OpenDisplay tag through Home Assistant, #782). Left
+                    # out when no cell is Flat, so other records keep
+                    # their shape.
+                    render_info["dither_regions"] = dither_regions
                 if stamp_into is not None:
                     # Silent warm: record the frame for the caller (Decks) without
                     # touching the live map, so the device keeps serving its
@@ -3404,7 +3511,14 @@ class PushManager:
                     if page_id and per_deck is not None and page_id in per_deck:
                         per_deck[page_id] = dict(render_info)
                 else:
-                    self._replace_latest_render_locked(renderer.device, render_info)
+                    # History Resend and an explicit dashboard Send must reach
+                    # polling publishers even if the pixels match (#809). Keep
+                    # this id out of the deck cache. A background freshness
+                    # bump changes the timestamp but never creates a new id.
+                    live = render_info
+                    if force_client_refetch or (force_publish and source in ("page", "resend")):
+                        live = {**render_info, "send_request": uuid.uuid4().hex}
+                    self._replace_latest_render_locked(renderer.device, live)
                     # The live frame changed; a pending patch document
                     # anchored to the previous frame must not survive it.
                     self._drop_patches_locked(renderer.device, keep_digest=result.digest)
@@ -3702,7 +3816,7 @@ class PushManager:
         return out.getvalue()
 
     def _resolve_render_settings(
-        self, renderer: Renderer, *, image_fit: str | None = None
+        self, renderer: Renderer, *, image_fit: str | None = None, native_palette_test: bool = False
     ) -> dict[str, Any]:
         """Resolve the effective settings for one renderer push: base
         runtime settings, the per-push fit override, and any Calibration-
@@ -3736,6 +3850,29 @@ class PushManager:
             # read ``image_fit`` (server-side fit_to_panel); pi_png passes it
             # to the client via its ``scale`` payload field.
             settings = {**settings, "image_fit": image_fit, "scale": image_fit}
+        if self._devices is not None and renderer.id.split("__", 1)[0] == "esp32_bin":
+            device = self._devices.devices.get(renderer.device)
+            if device is not None and device.kind_of in PICPAK_CHROMA_KINDS:
+                from app.chroma import picpak
+
+                status = self._device_status_fn().get(device.id) or {}
+                options = picpak.active_photo_options(device, status, self._settings)
+                if options is not None:
+                    return {
+                        "_picpak_chroma": options,
+                        "image_fit": settings.get("image_fit", "fit"),
+                    }
+        if native_palette_test:
+            # The pattern already names nominal ink slots. Tone mapping to
+            # measured RGB values before quantisation would mix the inks.
+            return {
+                **settings,
+                "_native_palette_test": True,
+                "calibrated": False,
+                "dither": "none",
+                "saturation": 1.0,
+                "contrast": 1.0,
+            }
         if self._palette_profile_store is not None and renderer.device is not None:
             profile = _resolve_full_profile(
                 device_id=renderer.device,
@@ -3814,7 +3951,10 @@ class PushManager:
         # last-known battery decides whether its push wears the warning.
         # A composition fanned out to a Pi + a TRMNL only paints the
         # chip on the TRMNL artifact when its battery is low.
-        composition_png = self._overlay_low_battery_if_needed(composition_png, renderer.device)
+        if not settings.get("_native_palette_test") and not (
+            settings.get("_picpak_chroma") or {}
+        ).get("swatches"):
+            composition_png = self._overlay_low_battery_if_needed(composition_png, renderer.device)
         artifact = renderer.transform(composition_png, panel=panel, settings=settings)
         digest = hashlib.sha256(artifact).hexdigest()[:16]
 

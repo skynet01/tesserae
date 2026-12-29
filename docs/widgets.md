@@ -117,7 +117,7 @@ Lowercase `[a-z0-9_]` is a convention, not a requirement. Name it
     Types: `string`, `textarea`, `number`, `slider`,
     `select` (needs `choices` OR `choices_from`), `multiselect` (same),
     `boolean`, `color`, `location_search`, plus the special-purpose
-    `variables_textarea` and `entity_overrides`.
+    `variables_textarea`, `map` and `entity_overrides`.
 
     Don't ship a `variant` option for visual direction. Page-level `data-style` controls shapes across widgets.
     For layout choices such as `stack` vs `side`, use an option named `layout` with values that describe the shape.
@@ -273,6 +273,25 @@ Lowercase `[a-z0-9_]` is a convention, not a requirement. Name it
   ```
 
 Full schema: [`schema/plugin.schema.json`](https://github.com/dmellok/tesserae/blob/main/schema/plugin.schema.json).
+
+### Key/value options
+
+Use `map` to let people add and remove text pairs in the dashboard or canvas editor.
+
+```json
+{
+  "name": "colour_symbols",
+  "type": "map",
+  "label": "Colour symbols",
+  "default": {},
+  "choices": [{"value": "#0000ff", "label": "Blue"}]
+}
+```
+
+Without `choices` the key is a text input. Static choices or `choices_from` supply a dropdown.
+Previously saved keys remain editable when the choices change. The editor trims keys,
+rejects empty or duplicate keys and passes a JSON object of strings to the widget.
+An empty object clears overrides. Validate any widget-specific rules when reading options.
 
 ### Dynamic cell-option choices, `choices_from`
 
@@ -1087,6 +1106,19 @@ These models call Google's Gemini API directly, with charges logged under the ma
 Without a fal.ai key, other edits and text-to-picture calls use Nano Banana if a Gemini key exists, otherwise GPT Image.
 `gpt_image` still uses OpenAI when both keys are set.
 Widgets keep calling `job.fal.generate`; reference-image URLs are fetched through `app.net_guard`.
+
+A self-hosted image server can paint instead: any server on your network that speaks OpenAI's Images API (`/images/edits` and `/images/generations`, answering with `b64_json`).
+Choose **Self-hosted** as the image service and set its address under `app.image_server.url`, falling back to `TESSERAE_IMAGE_SERVER_URL`.
+`app.image_server.size` (`TESSERAE_IMAGE_SERVER_SIZE`) is the longer edge it paints at, 1024 when unset; the other edge follows the widget's aspect, in multiples of 16.
+A key is optional: the server is sent only `app.image_server.api_key` (`TESSERAE_IMAGE_SERVER_KEY`), never the OpenAI key, and no `Authorization` header when it has none.
+Every edit and text-to-picture call then goes there whatever model the widget asked for (as the direct models `own_server` and `own_server_t2i`), and costs nothing, so nothing is charged to a budget or written to the ledger.
+`app.image_server.model` (`TESSERAE_IMAGE_SERVER_MODEL`) names the model for a server that has several, such as LocalAI; it is `default` when unset, which a server with one model ignores.
+Each picture may take up to ten minutes, as such servers paint one at a time and queue the rest; `app.image_server.timeout` (`TESSERAE_IMAGE_SERVER_TIMEOUT`) sets other seconds, from 30 to 3600.
+Steps, guidance and sampler stay the server's own settings, as each server names them differently.
+Under Automatic it paints only when no fal.ai, Gemini or OpenAI key can.
+
+It has been tried with stable-diffusion.cpp's `sd-server` (Vulkan, on a Radeon 890M) running FLUX.2 klein 4B at 4 steps and cfg 1: about 30 seconds a picture at 800 pixels, 50 to 70 at 1024.
+Klein follows a short, direct prompt best: with a widget's long prompt it tends to copy what the photograph shows, such as lowered landing gear, so a widget that lets the operator set the prompt pays off here.
 
 ### Pictures from Wikimedia Commons: `app.commons`
 

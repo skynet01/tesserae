@@ -174,6 +174,7 @@ def test_create_page_with_default_layout(app: Flask, tmp_path: Path) -> None:
     pid = _new(client, name="Home", layout="1_cell")
     page = _store(tmp_path).get(pid)
     assert page is not None
+    assert page.style == "bento" and page.cells[0].style is None
     assert page.panel is None  # derived from settings
     assert len(page.cells) == 1
     assert page.cells[0].plugin is None
@@ -1887,6 +1888,7 @@ def test_create_freeform_dashboard_redirects_to_composer(app: Flask) -> None:
     pid = resp.location.rsplit("/", 1)[1]
     page = app.config["PAGE_STORE"].get(pid)
     assert page is not None and page.layout_kind == "canvas" and page.canvas is not None
+    assert page.style == page.canvas.style == "bento"
 
 
 def test_edit_canvas_page_redirects_to_composer(app: Flask) -> None:
@@ -1914,6 +1916,45 @@ def test_dashboards_list_shows_freeform_badge_and_choice(app: Flask) -> None:
     body = client.get("/pages").get_data(as_text=True)
     assert "Corner" in body and "Freeform" in body
     assert 'name="layout_kind"' in body  # create form offers Grid / Freeform
+
+
+def test_copy_widget_to_empty_cell(app: Flask, tmp_path: Path) -> None:
+    _set_panel(app, 800, 600)
+    client = app.test_client()
+    _sign_in(client)
+    pid = _new(client, name="Home", layout="2x2_grid")
+
+    first, second, _, last = _store(tmp_path).get(pid).cells
+    path = f"/pages/{pid}/cells"
+    headers = {"X-Requested-With": "fetch"}
+
+    def copy(src: str, dst: str) -> bool:
+        return client.post(f"{path}/{dst}/copy", json={"source": src}, headers=headers).get_json()[
+            "ok"
+        ]
+
+    assert not copy(first.id, last.id)
+    client.post(f"{path}/{first.id}", data={"plugin": "widget_a"})
+    client.post(f"{path}/{first.id}", data={"plugin": "widget_a", "opt_format": "12h"})
+    assert not copy("unknown", last.id)
+    assert not copy(first.id, "unknown")
+    assert copy(first.id, last.id)
+    clone = _store(tmp_path).get(pid).cells[3]
+    assert (clone.id, clone.x, clone.y, clone.w, clone.h) == (
+        last.id,
+        last.x,
+        last.y,
+        last.w,
+        last.h,
+    )
+    assert clone.plugin == "widget_a" and clone.options["format"] == "12h"
+    client.post(f"{path}/{last.id}", data={"plugin": "widget_a", "opt_format": "24h"})
+    assert not copy(first.id, last.id)
+    assert _store(tmp_path).get(pid).cells[0].options["format"] == "12h"
+    assert _store(tmp_path).get(pid).cells[3].options["format"] == "24h"
+    client.post(f"/pages/{pid}/status-bar/toggle", data={})
+    bar = _store(tmp_path).get(pid).status_bar_cell_id
+    assert bar and not copy(bar, second.id) and not copy(first.id, bar)
 
 
 def test_swap_cells_exchanges_contents_not_boxes(app: Flask, tmp_path: Path) -> None:

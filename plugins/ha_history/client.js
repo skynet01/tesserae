@@ -23,9 +23,17 @@ const TREND_ACCENT_TOKEN = {
 };
 
 function escapeHtml(s) {
-  return String(s ?? "").replace(/[&<>"']/g, (c) => ({
-    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
-  }[c]));
+  return String(s ?? "").replace(
+    /[&<>"']/g,
+    (c) =>
+      ({
+        "&": "&amp;",
+        "<": "&lt;",
+        ">": "&gt;",
+        '"': "&quot;",
+        "'": "&#39;",
+      })[c]
+  );
 }
 
 // ``title`` is the cell's own Title option; the server falls it back to
@@ -41,9 +49,11 @@ function renderSingle(item, hours, title, valueStyle, t) {
   const headline = valueStyle === "headline";
   const chart = `
       <div style="flex:1 1 auto;min-height:0;position:relative">
-        ${Array.isArray(item.values) && item.values.length
-          ? '<canvas></canvas>'
-          : `<p class="u-muted">${escapeHtml(t("no_samples_in_window", "No samples in the window."))}</p>`}
+        ${
+          Array.isArray(item.values) && item.values.length
+            ? "<canvas></canvas>"
+            : `<p class="u-muted">${escapeHtml(t("no_samples_in_window", "No samples in the window."))}</p>`
+        }
       </div>`;
   const lowHigh = `
         <span class="chart-key"><span class="u-label">${escapeHtml(t("low", "Low"))}</span> ${escapeHtml(item.min || "-")}</span>
@@ -61,7 +71,7 @@ function renderSingle(item, hours, title, valueStyle, t) {
       <div class="chart-legend">
         <span class="chart-key u-spread" style="gap:var(--space-3)">
           <span style="font-weight:var(--fw-black);font-size:var(--fs-lead);color:var(--text-primary)">
-            ${escapeHtml(item.current)}${item.unit ? `<small style="font-size:.6em;color:var(--text-muted);font-weight:var(--fw-bold)"> ${escapeHtml(item.unit)}</small>` : ""}
+            ${escapeHtml(item.current)}${item.unit ? `<small style="font-size:var(--fs-label);color:var(--text-secondary);font-weight:var(--fw-bold)"> ${escapeHtml(item.unit)}</small>` : ""}
           </span>
           <i class="ph-bold ${trendPh}" style="color:${trendAccent};font-size:1em"></i>
         </span>
@@ -69,9 +79,10 @@ function renderSingle(item, hours, title, valueStyle, t) {
       </div>`;
   return `
     <style>
+      .chart-key .u-label { font-size: inherit; color: var(--text-secondary); }
       .hist-headline { display: flex; align-items: baseline; justify-content: space-between; gap: var(--space-3); flex: 0 0 auto; }
       .hist-headline-v { font-size: var(--fs-display); font-weight: var(--fw-black); line-height: var(--lh-tight); color: var(--text-primary); font-variant-numeric: tabular-nums; white-space: nowrap; }
-      .hist-headline-v small { font-size: .45em; color: var(--text-muted); font-weight: var(--fw-bold); }
+      .hist-headline-v small { font-size: .45em; color: var(--text-secondary); font-weight: var(--fw-bold); }
       .hist-headline-v i { font-size: .5em; vertical-align: .3em; }
       .hist-headline-lohi { display: flex; flex-direction: column; align-items: flex-end; gap: var(--space-1); }
     </style>
@@ -85,11 +96,14 @@ function renderSingle(item, hours, title, valueStyle, t) {
 }
 
 function renderMulti(items, title, hours, t) {
-  const rows = items.map((it, i) => {
-    const accent = TREND_ACCENT[it.trend] || TREND_ACCENT.flat;
-    const ph = TREND_ICON[it.trend] || TREND_ICON.flat;
-    const unit = it.unit ? `<small style="font-size:.65em;color:var(--text-muted);font-weight:var(--fw-semi)"> ${escapeHtml(it.unit)}</small>` : "";
-    return `
+  const rows = items
+    .map((it, i) => {
+      const accent = TREND_ACCENT[it.trend] || TREND_ACCENT.flat;
+      const ph = TREND_ICON[it.trend] || TREND_ICON.flat;
+      const unit = it.unit
+        ? `<small style="font-size:var(--fs-label);color:var(--text-secondary);font-weight:var(--fw-semi)"> ${escapeHtml(it.unit)}</small>`
+        : "";
+      return `
       <div class="list-row ${i % 2 ? "is-zebra" : ""}">
         <div class="list-lead">
           <i class="ph-bold ${ph}" style="color:${accent}"></i>
@@ -97,7 +111,8 @@ function renderMulti(items, title, hours, t) {
         </div>
         <span class="list-meta">${escapeHtml(it.current)}${unit}</span>
       </div>`;
-  }).join("");
+    })
+    .join("");
   return `
     <div class="w-title">
       <i class="ph-bold ph-chart-line-up" style="color:var(--accent-3)"></i>
@@ -154,8 +169,8 @@ export default function render(shadow, ctx) {
       <style>
         .hist-frag-value { display: flex; flex-direction: column; align-items: center; justify-content: center; height: 100%; gap: var(--space-1); }
         .hist-frag-value .v { font-size: clamp(1.8em, 26cqmin, 6em); font-weight: var(--fw-black); line-height: 1; color: ${accent}; font-variant-numeric: tabular-nums; }
-        .hist-frag-value .v small { font-size: .38em; color: var(--text-muted); font-weight: var(--fw-bold); }
-        .hist-frag-value .lo-hi { display: flex; gap: var(--space-3); font-size: var(--fs-caption); font-weight: var(--fw-bold); color: var(--text-muted); text-transform: uppercase; letter-spacing: var(--ls-label); }
+        .hist-frag-value .v small { font-size: .38em; color: var(--text-secondary); font-weight: var(--fw-bold); }
+        .hist-frag-value .lo-hi { display: flex; gap: var(--space-3); font-size: var(--fs-caption); font-weight: var(--fw-bold); color: var(--text-secondary); text-transform: var(--label-transform, uppercase); letter-spacing: var(--ls-label); }
       </style>
       <div class="w" data-widget="ha_history"><div class="w-body hist-frag-value">
         <span class="v">${escapeHtml(it.current)}${it.unit ? `<small> ${escapeHtml(it.unit)}</small>` : ""} <i class="ph-bold ${ph}" style="color:${accent};font-size:.42em;vertical-align:.35em"></i></span>
@@ -166,15 +181,18 @@ export default function render(shadow, ctx) {
 
   let body;
   if (frag === "chart") {
-    body = single && Array.isArray(items[0].values) && items[0].values.length
-      ? '<div class="w-body"><div style="flex:1 1 auto;min-height:0;position:relative"><canvas></canvas></div></div>'
-      : `<div class="w-body"><p class="u-muted">${escapeHtml(t("no_chart_for_selection", "No chart for this selection."))}</p></div>`;
+    body =
+      single && Array.isArray(items[0].values) && items[0].values.length
+        ? '<div class="w-body"><div style="flex:1 1 auto;min-height:0;position:relative"><canvas></canvas></div></div>'
+        : `<div class="w-body"><p class="u-muted">${escapeHtml(t("no_chart_for_selection", "No chart for this selection."))}</p></div>`;
   } else {
-    body = single ? renderSingle(items[0], hours, title, data.value_style, t) : renderMulti(items, title, hours, t);
+    body = single
+      ? renderSingle(items[0], hours, title, data.value_style, t)
+      : renderMulti(items, title, hours, t);
   }
   shadow.innerHTML = `
     ${css}
-    <div class="w" data-widget="ha_history">${body}</div>`;
+    <div class="w${ctx?.cell?.style === "bento" ? " bento readings" : ""}" data-widget="ha_history">${body}</div>`;
 
   if (items.length === 1) {
     const item = items[0];
@@ -196,7 +214,11 @@ export default function render(shadow, ctx) {
           radius: 5,
         });
       }
-      if (data.show_min_max !== false && Number.isFinite(item.max_idx) && item.max_idx !== item.min_idx) {
+      if (
+        data.show_min_max !== false &&
+        Number.isFinite(item.max_idx) &&
+        item.max_idx !== item.min_idx
+      ) {
         markers.push({
           index: item.max_idx,
           color: tok.accent2,
@@ -211,31 +233,43 @@ export default function render(shadow, ctx) {
       // series length so it tracks across the chart's x-axis rather
       // than bunching up at the start.
       let overlay = null;
-      if (data.show_profile !== false && Array.isArray(item.hourly_profile) && item.hourly_profile.some((v) => v != null)) {
+      if (
+        data.show_profile !== false &&
+        Array.isArray(item.hourly_profile) &&
+        item.hourly_profile.some((v) => v != null)
+      ) {
         const stretched = stretchProfile(item.hourly_profile, item.values.length);
         if (stretched) {
           overlay = { values: stretched, color: tok.textMuted };
         }
       }
 
-      const threshold = Number.isFinite(data.threshold) ? {
-        value: data.threshold,
-        label: `${formatThresholdLabel(data.threshold)}${item.unit ? " " + item.unit : ""}`,
-        color: tok.accent1,
-      } : null;
+      const threshold = Number.isFinite(data.threshold)
+        ? {
+            value: data.threshold,
+            label: `${formatThresholdLabel(data.threshold)}${item.unit ? " " + item.unit : ""}`,
+            color: tok.accent1,
+          }
+        : null;
 
       // Clock times / dates from the server (one per plotted point, in the
       // app's timezone). Sample ordinals are the fallback for history with
       // no usable timestamps; they say nothing about when, so they're the
       // last resort rather than the default.
-      const axis = Array.isArray(item.times) && item.times.length === item.values.length
-        ? item.times
-        : item.values.map((_, i) => `${i + 1}`);
+      const axis =
+        Array.isArray(item.times) && item.times.length === item.values.length
+          ? item.times
+          : item.values.map((_, i) => `${i + 1}`);
 
       lineChart(canvas, {
         tokens: tok,
         labels: axis,
         values: item.values,
+        // Sample times, so a stretch with no change keeps its real width.
+        at: item.at,
+        until: item.until,
+        held: item.held,
+        ticks: item.ticks,
         color: accent,
         markers,
         overlay,

@@ -1,21 +1,32 @@
 {% extends "_base.html" %}
 {% from "_components.html" import button, text_input, number_input, select_field %}
 {% block title %}Setup, Tesserae{% endblock %}
-{% block page_class %}page-narrow{% endblock %}
+{% block page_class %}first-run{% endblock %}
 
 {% block head_extra %}
-{% if via_agent %}<link rel="stylesheet" href="{{ url_for('static', filename='style/agent-page.css') }}">{% endif %}
+<link rel="stylesheet" href="{{ url_for('static', filename='style/first-run.css') }}">
+{% if usb_pairing %}
+<link rel="stylesheet" href="{{ url_for('static', filename='style/usb-setup.css') }}">
+<script defer src="{{ url_for('static', filename='usb-setup.js') }}"></script>
+{% endif %}
+{% if via_agent or step == 'agent' %}<link rel="stylesheet" href="{{ url_for('static', filename='style/agent-page.css') }}">{% endif %}
 {% endblock %}
 
 {# Focused flow: hide the main nav so the wizard is the only thing to do. #}
 {% block topnav %}{% endblock %}
 
 {% block main %}
-<section class="wizard">
+<section class="wizard" data-step="{{ step }}">
+  <div class="first-top">
+    <a href="{{ url_for('index') }}"><img src="{{ url_for('static', filename='brand/icon.svg') }}" width="30" height="30" alt="">Tesserae</a>
+    <form method="post" action="{{ url_for('onboarding.skip') }}" class="form wizard-skip">
+      <button type="submit" class="ghost">Skip setup</button>
+    </form>
+  </div>
   <ol class="wizard-steps" aria-label="Setup progress">
     {% for s in steps %}
-    <li class="wizard-step {% if s.current %}is-current{% elif s.done %}is-done{% endif %}">
-      <span class="wizard-step-dot">{% if s.done and not s.current %}<i class="ph-fill ph-check-circle" aria-hidden="true"></i>{% else %}{{ loop.index }}{% endif %}</span>
+    <li {% if s.current %}aria-current="step"{% endif %} class="wizard-step {% if s.current %}is-current{% elif loop.index0 < step_index %}is-past{% endif %}">
+      <span class="wizard-step-dot"></span>
       <span class="wizard-step-label">{{ s.label }}</span>
     </li>
     {% endfor %}
@@ -25,23 +36,25 @@
 
     {# ---------- Welcome ---------- #}
     {% if step == 'welcome' %}
-    <h1>Welcome to Tesserae</h1>
-    <p class="lede">A few quick steps to get a dashboard onto your first panel. You can skip any time and configure things later under Settings.</p>
-    <ol class="wizard-overview">
-      <li><strong>Timezone</strong>, so schedules fire at your wall-clock time.</li>
-      <li><strong>Transport</strong>, REST API (no broker needed) or MQTT.</li>
-      <li><strong>Device</strong>, pair the panel with a 6-digit code (REST) or register it via discovery (MQTT).</li>
-      <li><strong>Dashboard</strong>, a starter layout, pushed to the panel.</li>
-    </ol>
-    <div class="wizard-nav">
-      <span></span>
-      <a class="primary" href="{{ url_for('onboarding.step', step='share') }}"><i class="ph ph-arrow-right" aria-hidden="true"></i><span>Get started</span></a>
+    <div class="first-art" aria-hidden="true">
+      <div class="first-print">
+        {% if show_fuji %}<img src="{{ url_for('plugins.plugin_asset', plugin_id='date_scenic', asset='static/dawn.png') }}" alt="">{% endif %}
+        <div class="first-caption"><strong>Tesserae</strong><span>M &nbsp; T &nbsp; W &nbsp; T &nbsp; F &nbsp; S &nbsp; S</span></div>
+      </div>
+    </div>
+    <div class="first-hello">
+      <h1>Welcome to Tesserae</h1>
+      <p class="lede">Connect a display or start with a preview in your browser.</p>
+      <p class="first-hint">Build your first dashboard by hand, in chat, or with an AI agent you already use.</p>
+      <div class="wizard-nav">
+        <a class="primary" href="{{ url_for('onboarding.step', step='share' if offer_online else 'timezone') }}"><span>Get started</span><i class="ph ph-arrow-right" aria-hidden="true"></i></a>
+      </div>
     </div>
 
     {# ---------- Timezone ---------- #}
     {% elif step == 'timezone' %}
     <h1>What timezone are you in?</h1>
-    <p class="lede">Used by the scheduler when interpreting daily fire times and time-of-day windows. Pick your timezone so an <em>8:00 AM</em> schedule actually fires at 8 AM local, not 8 AM UTC.</p>
+    <p class="lede">Choose the local time for scheduled updates, clocks and calendars.</p>
     <form method="post" action="{{ url_for('onboarding.save_timezone') }}" class="form wizard-timezone-form">
       <div class="field">
         <label for="onboard-tz">Timezone</label>
@@ -66,8 +79,8 @@
 
     {# ---------- Broker ---------- #}
     {% elif step == 'broker' %}
-    <h1>Pick a transport</h1>
-    <p class="lede">How devices fetch frames from Tesserae. REST is the no-broker option, default for new installs. MQTT is the lower-latency option if you already run a broker (or you're a Home Assistant user with Mosquitto installed).</p>
+    <h1>How will your display connect?</h1>
+    <p class="lede">Choose how your displays receive updates. You can change this later in Server settings.</p>
     <form method="post" action="{{ url_for('onboarding.save_broker') }}" class="form wizard-broker-form" data-transport-form>
       <fieldset class="wizard-transport-choice">
         <legend class="visually-hidden">Transport</legend>
@@ -75,14 +88,14 @@
           <input type="radio" name="transport" value="rest" {% if default_transport != 'mqtt' %}checked{% endif %} data-transport-rest>
           <span class="transport-radio-body">
             <strong>REST API <span class="muted">(recommended)</span></strong>
-            <span class="muted">Devices poll <code>/api/v1/device/&lt;id&gt;/frame</code> over HTTP. No broker setup. Pair each device with a 6-digit code on the next step.</span>
+            <span class="muted">Choose this for USB setup and battery-powered displays. Your display checks for updates over Wi-Fi.</span>
           </span>
         </label>
         <label class="transport-radio">
           <input type="radio" name="transport" value="mqtt" {% if default_transport == 'mqtt' %}checked{% endif %} data-transport-mqtt>
           <span class="transport-radio-body">
             <strong>MQTT</strong>
-            <span class="muted">Devices subscribe to a broker for frame announces. Lower latency, but you need a broker (built-in or external). Suits always-on clients such as a Raspberry Pi; battery ESP32 boards sleep between frames and should use REST.</span>
+            <span class="muted">Use a broker for always-on displays such as a Raspberry Pi.</span>
           </span>
         </label>
       </fieldset>
@@ -156,9 +169,17 @@
 
     {# ---------- Device ---------- #}
     {% elif step == 'device' %}
-    {% if default_transport == 'rest' %}
+    {% if usb_pairing %}
+    {% with onboarding=true %}{% include "partials/_usb_setup.html" %}{% endwith %}
+    <div class="wizard-nav">
+      <a class="ghost" href="{{ url_for('onboarding.step', step='device') }}">Back to pairing</a>
+      <a class="ghost" href="{{ url_for('onboarding.step', step='agent') }}">Skip for now</a>
+    </div>
+    {% elif default_transport == 'rest' %}
     <h1>Pair a device</h1>
-    <p class="lede">Flash your panel with the <a href="https://tesserae.ink/flash" target="_blank" rel="noopener">web flasher</a> and point it at this server. It announces itself and appears below within a minute; click Register to approve it.</p>
+    <p class="lede">Plug in a supported ESP32 display with a USB data cable. Tesserae can install firmware, set up Wi-Fi and pair it for you.</p>
+    <a class="primary" href="{{ url_for('onboarding.step', step='device', usb=1) }}"><i class="ph ph-usb" aria-hidden="true"></i>Set up over USB</a>
+    <p class="lede">For manual setup, use the <a href="https://tesserae.ink/flash" target="_blank" rel="noopener">web flasher</a> if needed and point your display at this server. Look for it below and choose <strong>Register</strong>. If it asks for a code, open <strong>Pair with a code</strong>.</p>
     {# Live discovery, same as the MQTT branch: a panel on the Tesserae
        firmware announces over /api/v1/device/discover, so most devices never
        need the pairing code below. Refresh when one turns up. #}
@@ -181,15 +202,15 @@
       {% endfor %}
     </ul>
     {% elif not instances %}
-    <p class="field-help wizard-waiting"><i class="ph ph-broadcast" aria-hidden="true"></i> Waiting for a panel to announce itself. This page updates on its own.</p>
+    <p class="field-help wizard-waiting"><i class="ph ph-broadcast" aria-hidden="true"></i> Waiting for a panel to announce itself. This page updates on its own. If nothing appears after a minute, check the server address and Wi-Fi on the panel.</p>
     {% endif %}
 
     {# A client that can't announce (an e-reader plugin, a hand-rolled
        client) pairs with a code instead. Open by default only while a code
        is live, so a just-issued code stays in view. #}
-    <details class="wizard-manual"{% if pairing_reveal or pairing_codes %} open{% endif %}>
+    <details class="wizard-manual" id="pair-device"{% if pairing_reveal or pairing_codes %} open{% endif %}>
     <summary>Pair with a code instead</summary>
-    <p class="field-help">For a client that asks for a pairing code. It POSTs the code to <code>/api/v1/device/register</code>; each code is single-use and expires in 10 minutes.</p>
+    <p class="field-help">Enter the code on your display. Each code works once and expires in 10 minutes. Generate another if it expires.</p>
 
     {% if pairing_reveal %}
     <div class="pair-reveal" role="status" aria-live="polite">
@@ -207,6 +228,7 @@
     {% endif %}
 
     <form method="post" action="{{ url_for('auth.devices_pair_issue') }}" class="form">
+      <input type="hidden" name="wizard" value="1">
       {{ text_input('onboard-pair-note', 'note', 'Optional note', value='',
                     placeholder='e.g. for bedroom Pico',
                     help='Shown alongside the code so parallel codes are easy to tell apart.') }}
@@ -221,6 +243,7 @@
         <span><code>{{ p.code }}</code> · expires in {{ p.seconds_left // 60 }}m {{ '%02d' % (p.seconds_left % 60) }}s {% if p.note %} · {{ p.note }}{% endif %}</span>
         <form method="post" action="{{ url_for('auth.devices_pair_revoke', code=p.code) }}" class="form form--inline"
               onsubmit="return confirm('Revoke code {{ p.code }}?');">
+          <input type="hidden" name="wizard" value="1">
           <div class="actions">{{ button('Revoke', icon='trash', variant='ghost') }}</div>
         </form>
       </li>
@@ -239,9 +262,9 @@
     <div class="wizard-nav">
       <span></span>
       {% if instances %}
-      <a class="primary" href="{{ url_for('onboarding.step', step='dashboard') }}"><span>Continue</span><i class="ph ph-arrow-right" aria-hidden="true"></i></a>
+      <a class="primary" href="{{ url_for('onboarding.step', step='agent') }}"><span>Continue</span><i class="ph ph-arrow-right" aria-hidden="true"></i></a>
       {% else %}
-      <a class="ghost" href="{{ url_for('onboarding.step', step='dashboard') }}"><span>Skip for now</span><i class="ph ph-arrow-right" aria-hidden="true"></i></a>
+      <a class="ghost" href="{{ url_for('onboarding.step', step='agent') }}"><span>Skip for now</span><i class="ph ph-arrow-right" aria-hidden="true"></i></a>
       {% endif %}
     </div>
     {% else %}
@@ -309,15 +332,32 @@
 
     <div class="wizard-nav">
       <span></span>
-      <a class="primary" href="{{ url_for('onboarding.step', step='dashboard') }}"><i class="ph ph-arrow-right" aria-hidden="true"></i><span>Next</span></a>
+      <a class="primary" href="{{ url_for('onboarding.step', step='agent') }}"><i class="ph ph-arrow-right" aria-hidden="true"></i><span>Next</span></a>
     </div>
     {% endif %}{# default_transport rest vs mqtt #}
 
+    {% elif step == 'agent' %}
+    <h1>How would you like to build?</h1>
+    <p class="lede">Use either option, both, or just the editor. You can change these settings later on the Agent page.</p>
+    {% include "_chat_choice.html" %}
+    <details class="first-agent" {% if request.args.get('connect') or agent_token_state == 'shown' %}open{% endif %}>
+      <summary>Connect an external AI agent via MCP{% if agent_bridge.seen %} · Connected{% endif %}</summary>
+      <p class="field-help">Keep chatting in Claude, Codex or another MCP client. This connection gives that app access to Tesserae. It doesn’t power the built-in chat. Only connect apps you trust.</p>
+      <div data-agent-poll data-status-url="{{ url_for('agent_page.status') }}" data-state="{{ agent_state }}" data-seen="{{ 1 if agent_bridge.seen else 0 }}">
+        {% include "partials/_agent_connect.html" %}
+      </div>
+    </details>
+    <script src="{{ url_for('static', filename='agent-page.js') }}" defer></script>
+    <div class="wizard-nav">
+      <span class="field-help">Continue whenever you’re ready.</span>
+      <a class="primary" href="{{ url_for('onboarding.step',step='dashboard') }}">Continue<i class="ph ph-arrow-right" aria-hidden="true"></i></a>
+    </div>
     {# ---------- Dashboard ---------- #}
     {% elif step == 'dashboard' %}
-    <h1>Your first dashboard</h1>
+    <h1>{{ 'Your dashboards' if pages else 'Your first dashboard' }}</h1>
+    {% if has_chat %}<button type="button" class="dx-btn" data-ada-open><i class="ph ph-chat-circle" aria-hidden="true"></i>Draft with Tess</button>{% endif %}
     {% if pages %}
-    <p class="lede">Your first dashboard is ready. Push it to your panel to confirm everything's wired up, then finish, or open the editor to make it yours.</p>
+    <p class="lede">Choose a dashboard to edit or send, or finish setup now.</p>
     <ul class="wizard-pages">
       {% for p in pages %}
       <li>
@@ -331,37 +371,6 @@
       </li>
       {% endfor %}
     </ul>
-
-    {# Community CTA. Same three links (Discussions / Discord / Sponsor)
-       as the footer and the Settings -> About card, injected via the
-       app-wide context processor so the URL set stays in sync. #}
-    <section class="wizard-community" aria-label="Community">
-      <h2 class="wizard-subhead">Join the community</h2>
-      <p class="lede">Come say hi, share your dashboards, or help shape what's next.</p>
-      <ul class="community-cta-list">
-        <li>
-          <a href="{{ community_discussions_url }}" target="_blank" rel="noreferrer noopener" class="community-cta">
-            <i class="ph ph-chats-circle" aria-hidden="true"></i>
-            <span class="community-cta-title">GitHub Discussions</span>
-            <span class="community-cta-sub">Show off your dashboards, ask questions, weigh in on what's next.</span>
-          </a>
-        </li>
-        <li>
-          <a href="{{ community_discord_url }}" target="_blank" rel="noreferrer noopener" class="community-cta">
-            <i class="ph ph-discord-logo" aria-hidden="true"></i>
-            <span class="community-cta-title">Discord</span>
-            <span class="community-cta-sub">Live chat with other Tesserae users and the maintainer.</span>
-          </a>
-        </li>
-        <li>
-          <a href="{{ community_sponsor_url }}" target="_blank" rel="noreferrer noopener" class="community-cta">
-            <i class="ph ph-heart" aria-hidden="true"></i>
-            <span class="community-cta-title">Sponsor</span>
-            <span class="community-cta-sub">Tesserae is built in spare time; sponsorship is the surest signal to keep it growing.</span>
-          </a>
-        </li>
-      </ul>
-    </section>
 
     <div class="wizard-nav">
       <span></span>
@@ -390,8 +399,8 @@
     <p class="lede">Choose how to make your first dashboard. You can do the other later.</p>
     <div class="wizard-ways">
       <form method="post" action="{{ url_for('onboarding.create_starter') }}" class="wizard-way">
-        <h2 class="wizard-subhead"><i class="ph ph-sparkle" aria-hidden="true"></i> Start with a clock</h2>
-        <p>A ready-made dashboard, a clean clock sized to your panel and bound to the device you just registered. You can edit it later.</p>
+        <h2 class="wizard-subhead"><i class="ph ph-sparkle" aria-hidden="true"></i> Start with today</h2>
+        <p>A Mount Fuji print with today’s date and the current week. Edit the layout whenever you like.</p>
         {{ button('Create a starter dashboard', icon='sparkle') }}
       </form>
       <div class="wizard-way">
@@ -409,24 +418,13 @@
     {% endif %}
 
     {% elif step == 'share' %}
-    <h1>Help shape where Tesserae goes next?</h1>
-    <p class="lede">Tesserae is built by one person in their spare time. A tiny, anonymous signal from your install is genuinely the best map I have for what to work on. It takes one click, and it would mean a lot.</p>
-
-    <section class="wizard-community" aria-label="Online features">
-      <h2 class="wizard-subhead">Why it helps</h2>
-      <p class="lede">Opt in and Tesserae sends an anonymous heartbeat and install count, so I can see how many people run it, on what hardware, and which widgets get used. That decides what gets built, tested, and supported next. Right now I'm mostly guessing, and you'd be turning that guess into real signal.</p>
-
-      <h2 class="wizard-subhead">Completely first-party, and tiny</h2>
-      <p class="lede">This only ever talks to <code>api.tesserae.ink</code>, run by me. No third parties, no ad networks, nothing sold. What's sent: your install's random ID, the version, the widgets you add, and a coarse country from your IP (which is then discarded). No accounts, no personal data, no IP addresses stored. Read the exact payload on the <a href="https://docs.tesserae.ink/privacy/" target="_blank" rel="noreferrer noopener">privacy page</a>.</p>
-
-      <h2 class="wizard-subhead">Turn it on and you also get</h2>
-      <ul class="wizard-share-perks">
-        <li><i class="ph ph-bell" aria-hidden="true"></i> <strong>Update alerts</strong> when a new Tesserae version ships</li>
-        <li><i class="ph ph-broadcast" aria-hidden="true"></i> <strong>Firmware update indicators</strong> for your panels</li>
-        <li><i class="ph ph-chart-line-up" aria-hidden="true"></i> <strong>Install counts on widgets</strong>, so you can see what the community actually runs</li>
-        <li><i class="ph ph-heart" aria-hidden="true"></i> <strong>A say in the roadmap</strong>, counted installs shape what gets built</li>
-      </ul>
-    </section>
+    <h1>Enable online features?</h1>
+    <p class="lede">Get software and firmware update alerts and see widget install counts. You can keep these features off and still set up your display.</p>
+    <p class="lede">When enabled, Tesserae sends a daily heartbeat and widget usage counts to <code>api.tesserae.ink</code> to help prioritise development.</p>
+    <details class="wizard-manual">
+      <summary>What information is shared?</summary>
+      <p class="field-help">Reports include a random install ID, software version, hardware information and widgets you add. The service estimates your country from your IP address and discards the address. <a href="https://docs.tesserae.ink/privacy/" target="_blank" rel="noreferrer noopener">Read the full privacy details</a>.</p>
+    </details>
 
     <div class="wizard-nav">
       <form method="post" action="{{ url_for('onboarding.save_share') }}" class="form form--inline">
@@ -443,9 +441,6 @@
 
   </div>
 
-  <form method="post" action="{{ url_for('onboarding.skip') }}" class="form wizard-skip">
-    <button type="submit" class="ghost">Skip setup</button>
-  </form>
 </section>
 
 <script>

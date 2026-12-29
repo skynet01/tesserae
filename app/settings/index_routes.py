@@ -42,6 +42,7 @@ from app.device_loader import (
     Device,
     has_battery,
     has_buttons,
+    marked_no_battery,
     supports_capability,
     uses_renderer_settings,
 )
@@ -96,6 +97,64 @@ def _pending_pairings() -> list[dict[str, Any]]:
         }
         for p in store.list_pending()
     ]
+
+
+def _control_panels_url(device: Device) -> str | None:
+    from app import native_routes
+
+    if native_routes.is_on() and native_routes.can_draw(device):
+        return url_for("native_admin.library", device=device.id)
+    return None
+
+
+@bp.get("/displays")
+def displays() -> str:
+    """Read the same frame and timing data as device detail, without building its forms."""
+    from app.history_routes import history_view
+    from app.tz_resolve import app_timezone
+
+    registry = devices()
+    rows = []
+    for device in sorted(registry.all(), key=lambda d: d.display_name.casefold()):
+        if device.kind_of is None:
+            continue
+        kind = registry.get(device.kind_of)
+        status = _status_view(device)
+        if status["smart_sync"].get("state") == "off":
+            status["smart_sync"]["next_update"] = next_update.view_for_device(device)
+        overview = _device_overview(device, {"status": status, "state": {}})
+        battery = overview["battery"]
+        low = battery["low"]
+        health = status["health"]
+        rows.append(
+            {
+                "id": device.id,
+                "name": device.display_name,
+                "model": kind.display_name if kind else device.kind_of,
+                "health": health,
+                "seen": status["relative"],
+                "low": low,
+                "power": battery["value"] if status["parsed"] else "Unknown",
+                "attention": low or health != "ok",
+                "control_panels_url": _control_panels_url(device),
+                "overview": overview,
+            }
+        )
+    recent = history_view(
+        current_app.config["EVENT_LOG"].list(type="push", exclude_statuses=("warmed",), limit=8),
+        fold_presses=True,
+    )
+    return render_template(
+        "displays.html",
+        fleet=rows,
+        recent=recent[:3],
+        today=datetime.now(app_timezone()).strftime("%A, %d %B %Y").replace(", 0", ", "),
+    )
+
+
+@bp.get("/settings/find")
+def find_settings() -> str:
+    return render_template("settings_find.html")
 
 
 @bp.get("/settings")
@@ -254,7 +313,9 @@ def settings_area(area: str) -> str | Response:
         system_webhook_token_set = bool(
             (_app_raw.get("webhook_token_secret") or _app_raw.get("webhook_token") or "").strip()
         )
-        system_mcp_token_set = bool((_app_raw.get("mcp_token_secret") or "").strip())
+        from app import mcp_tokens as _mcp_tokens
+
+        system_mcp_token_set = bool(_mcp_tokens.list_tokens(settings_store()))
 
     # Auth state for the System → Authentication card. Cheap to compute,
     # so we read it for any tab, the template only uses it on System.
@@ -1402,6 +1463,7 @@ def _build_device_section(store: Any, device: Device) -> dict[str, Any] | None:
         # ``renderers.<clone_id>.<field>`` path (the fields are
         # just hidden from the Rendering tab in v0.67+).
         "calibration_picture_quality": calibration_picture_quality,
+        "em32dx_photo_tone": device.kind_of == "samsung_em32dx",
         # Per-device quiet-hours override. Read from the
         # manifest so the form can preselect the user's
         # current setting; ``quiet_hours_endpoint`` is None on
@@ -1424,9 +1486,12 @@ def _build_device_section(store: Any, device: Device) -> dict[str, Any] | None:
         "battery_offset": (device.manifest.get("battery_offset") or {} if is_instance else {}),
         "battery_offset_endpoint": (
             url_for("auth.devices_update_battery_offset", instance_id=device.id)
-            if is_instance and has_battery(device)
+            if is_instance and (has_battery(device) or marked_no_battery(device))
             else None
         ),
+        # "No battery (powered)" (#704): the Power section stays, with the
+        # switch alone, so it can be turned off again.
+        "no_battery": is_instance and marked_no_battery(device),
         # Per-device locale override (see app.locale_resolve).
         # Instances-only, same reasoning as quiet_hours /
         # battery_offset above: a kind's own manifest isn't
@@ -1589,9 +1654,12 @@ def _build_device_section(store: Any, device: Device) -> dict[str, Any] | None:
         if section["touch"] and native_routes.is_on()
         else None
     )
-    # The Controls section (button map, touch monitor) only for a device
-    # that has one of them.
-    section["has_controls"] = bool(section["button_map_capable"] or section["touch_monitor_url"])
+    section["control_panels_url"] = _control_panels_url(device)
+    section["has_controls"] = bool(
+        section["button_map_capable"]
+        or section["touch_monitor_url"]
+        or section["control_panels_url"]
+    )
     section["push_now_endpoint"] = url_for("auth.devices_push_now", instance_id=device.id)
     section["overview"] = _device_overview(device, section)
     section["battery_card"] = (
@@ -1985,8 +2053,22 @@ def device_calibration(instance_id: str) -> str | Response:
         return redirect(url_for("auth.settings_area", area="devices"))
     if not section["capabilities"]["calibration"]:
         abort(404)
+    from app.chroma import COMPILER_HELP, encoder_available, picpak
+
+    chroma = None
+    if picpak.supported(devices().get(instance_id), device_status().get(instance_id) or {}):
+        chroma = picpak.options(settings_store(), instance_id)
+        reported = picpak.display(device_status()[instance_id].get("parsed") or {})
+        if reported is not None:
+            saved = picpak.saved_display(settings_store(), instance_id) or reported
+            chroma["speed"] = picpak.SPEEDS[saved[0]]
+        chroma["available"] = encoder_available()
+        chroma["compiler_help"] = COMPILER_HELP
+        chroma["defaults"] = picpak.DEFAULTS
+        chroma["swatches"] = {key: picpak.swatches(key) for key in picpak.WIRE_PANEL}
     return render_template(
         "device_calibration.html",
+        chroma=chroma,
         section=section,
         active_area="devices",
         calibrating="",
@@ -3148,7 +3230,7 @@ def _firmware_view(device: Device, parsed: dict[str, Any]) -> dict[str, Any]:
 def _firmware_check_enabled() -> bool:
     """Whether outbound api.tesserae.ink calls are allowed.
 
-    Reads the master ``settings.app.online_features`` switch (on by default;
+    Reads the master ``settings.app.online_features`` switch (off by default;
     see :func:`app.online.online_enabled`). Firmware lookups, the app update
     check, and the marketplace install count all ride this one switch."""
     from app import online

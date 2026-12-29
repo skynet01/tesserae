@@ -64,6 +64,15 @@ UPDATE_REFRESH_FAILURE_BACKOFF_SECONDS = 5 * 60
 # window go (see ``Scheduler._fire_cycle``).
 _CYCLE_SEND_ATTEMPTS = 3
 
+# Smart sync may send a lineup's next step before its window opens, when the
+# display it is aiming at wakes this close ahead of the boundary. A display
+# that wakes on the clock checks in on the boundary itself, a few seconds
+# after it fetched, so a step that could only go once the window had opened
+# was always one wake late: the display collected the old dashboard and was
+# called back about a minute later for the new one. The ceiling matches the
+# longest lead wake alignment subtracts (``wake_alignment.LEAD_MAX_S``).
+SMART_SYNC_AHEAD_MAX_S = 120.0
+
 
 class ScheduleSource(Protocol):
     """What the scheduler needs from a schedule store: the file-backed
@@ -567,6 +576,15 @@ class Scheduler:
         # showing went up: what the min-hold gate measures a scheduled
         # advance from. A same-step re-fire (a refresh) leaves it alone.
         self._rotation_last_window_start: dict[str, float] = {}
+        # rotation_id -> the boundary the find pass is sending ahead of on
+        # this tick (see ``SMART_SYNC_AHEAD_MAX_S``). Set when the find
+        # pass returns the record, read by the fire for its window, and
+        # dropped once the fire is done.
+        self._cycle_ahead_at: dict[str, datetime] = {}
+        # rotation_id -> start of a dwell window whose step went out before
+        # the window opened. Until that window is over the find pass and the
+        # projection count the step as sent in it.
+        self._rotation_served_ahead: dict[str, float] = {}
         # v0.48 running-state pills. Tracks the most recent PushStatus
         # the scheduler observed for each schedule / rotation, plus a
         # human-readable reason string (e.g. "conditions not met") so
@@ -1419,8 +1437,11 @@ class Scheduler:
         panel (or is already showing it), False to retry, None when there
         is nothing to catch up."""
         candidates: list[tuple[float, int, int, Callable[[], bool | None]]] = []
+        selected = self._lineup_overrides().get(device_id)
         if entry.cycles:
             for rotation in self._cycle_records():
+                if selected and rotation.id != selected:
+                    continue
                 if not rotation.enabled or not self._cycle_reaches(rotation, device_id):
                     continue
                 state = self.compute_step_state(rotation, now)
@@ -1443,6 +1464,8 @@ class Scheduler:
                     )
                 )
         for schedule_id, fire in list(entry.fires.items()):
+            if selected and schedule_id != selected:
+                continue
             replay = self._missed_fire_to_replay(device_id, schedule_id, fire, now)
             if replay is None:
                 # Deleted, disabled, no longer aimed at this display, or
@@ -1694,11 +1717,15 @@ class Scheduler:
         if not lapsed:
             return
         rotations = {r.id: r for r in self._cycle_records()}
+        selected = self._lineup_overrides(states)
         for state in lapsed:
             if state.device_id in paused:
                 continue  # rejoins once the display's own pause is over
             sent = _sent_hold(state)
+            chosen = selected.get(state.device_id)
             rotation = rotations.get(state.rotation_id or "")
+            if chosen and state.rotation_id != chosen:
+                rotation = None
             if sent is not None:
                 # A hold set by a send (#663) kept the display out of every
                 # lineup it is in, so it rejoins whichever one is running
@@ -1708,7 +1735,8 @@ class Scheduler:
                     (
                         r
                         for r in self._lineups_reaching(state.device_id)
-                        if self.compute_step_state(r, now) is not None
+                        if (not chosen or chosen == r.id)
+                        and self.compute_step_state(r, now) is not None
                     ),
                     None,
                 )
@@ -2214,11 +2242,15 @@ class Scheduler:
         if self._deck_store is None or self._deck_nav_store is None:
             return
         paused = self._paused_or_read(now, paused)
-        sent_held = self._sent_held(now)
+        states = self._hold_states()
+        sent_held = self._sent_held(now, states)
+        selected = self._lineup_overrides(states)
         for deck in self._deck_store.all():
             if not deck.enabled or deck.home_timeout_minutes <= 0 or not deck.device_ids:
                 continue
             for device_id in deck.device_ids:
+                if selected.get(device_id, deck.id) != deck.id:
+                    continue
                 if device_id in paused:
                     continue  # returns home once the display's pause is over
                 if device_id in sent_held:
@@ -2296,7 +2328,10 @@ class Scheduler:
         at_wake: bool = False,
     ) -> None:
         if rotation.mode != "priority":
-            self._fire_cycle_locked(rotation, step_index, now, paused)
+            try:
+                self._fire_cycle_locked(rotation, step_index, now, paused)
+            finally:
+                self._settle_ahead(rotation.id, now)
             return
         with self._priority_lock:
             state = self.compute_step_state(rotation, now)
@@ -2307,6 +2342,23 @@ class Scheduler:
             self._fire_cycle_locked(
                 rotation, step_index, now, paused, only_device=only_device, at_wake=at_wake
             )
+
+    def _settle_ahead(self, rotation_id: str, now: datetime) -> None:
+        """After a fire the find pass aimed ahead of a boundary: when the
+        fire was recorded, the window that boundary opens counts as served."""
+        with self._lock:
+            ahead = self._cycle_ahead_at.pop(rotation_id, None)
+            if ahead is None:
+                return
+            if self._rotation_last_pushed_at.get(rotation_id) == now.timestamp():
+                self._rotation_served_ahead[rotation_id] = ahead.timestamp()
+
+    def _fire_step_state(self, rotation: Rotation, now: datetime) -> StepState | None:
+        """The dwell window a fire belongs to: the one ``now`` is in, or the
+        one about to open when the find pass sent the step ahead of it."""
+        with self._lock:
+            ahead = self._cycle_ahead_at.get(rotation.id)
+        return self.compute_step_state(rotation, ahead if ahead is not None else now)
 
     def _fire_cycle_locked(
         self,
@@ -2340,7 +2392,7 @@ class Scheduler:
             # can't swallow the next one (#167). ``_fire_rotation`` records
             # it for a sent step; this also covers the fires it only stamps
             # the moment for (every display held or paused).
-            scheduled_state = self.compute_step_state(rotation, now)
+            scheduled_state = self._fire_step_state(rotation, now)
             if scheduled_state is not None:
                 with self._lock:
                     if self._rotation_last_pushed_at.get(rotation.id) == now.timestamp():
@@ -2351,7 +2403,7 @@ class Scheduler:
                             scheduled_state.step_started_at.timestamp(),
                         )
             return
-        state = self.compute_step_state(rotation, now)
+        state = self._fire_step_state(rotation, now)
         if state is None:
             return  # window closed between find and fire; next tick recovers
         with self._lock:
@@ -2456,21 +2508,30 @@ class Scheduler:
         # next slot, though the send had been told it was held. Nothing is
         # caught up when the hold ends: the display takes the lineup again
         # at its next slot, as a held display takes the next step.
-        held = set(self._sent_held(now))
+        states = self._hold_states()
+        overridden = {
+            d for d, selected in self._lineup_overrides(states).items() if selected != schedule.id
+        }
+        held = set(self._sent_held(now, states)) | overridden
         exclude: set[str] | None = None
         if held:
             targets = (
                 device_filter if device_filter is not None else self._page_devices(schedule.page_id)
             )
             for device_id in sorted(targets & held):
-                self._log_deck_skip(device_id, schedule.id, schedule.page_id, "held by a send")
+                reason = "lineup override" if device_id in overridden else "held by a send"
+                self._log_deck_skip(device_id, schedule.id, schedule.page_id, reason)
             if targets and targets <= held:
                 # Every display is held: the slot counts, so it is not tried
                 # again on every tick, and the next one comes round as usual.
                 with self._lock:
                     self._last_fired[schedule.id] = now.timestamp()
                     self._last_status[schedule.id] = "held"
-                    self._last_reason[schedule.id] = "every display is held by a send"
+                    self._last_reason[schedule.id] = (
+                        "all displays held or following a lineup override"
+                        if targets & overridden
+                        else "every display is held by a send"
+                    )
                 return
             if device_filter is not None:
                 device_filter = device_filter - held
@@ -2611,7 +2672,9 @@ class Scheduler:
         promoted = (
             not fresh
             and callable(promoter)
-            and not self._warm_frame_is_stale(pusher, deck, device_id, target, now)
+            and not self._warm_frame_is_stale(
+                pusher, deck, device_id, target, now, state.step_started_at.timestamp()
+            )
             and promoter(device_id, target, extra={"deck_id": deck.id})
         )
         if not promoted:
@@ -2701,15 +2764,26 @@ class Scheduler:
 
     @staticmethod
     def _warm_frame_is_stale(
-        pusher: Any, deck: Deck, device_id: str, page_id: str, now: datetime
+        pusher: Any,
+        deck: Deck,
+        device_id: str,
+        page_id: str,
+        now: datetime,
+        window_start: float | None = None,
     ) -> bool:
         """True when the pre-warmed frame for ``page_id`` is older than twice
         the page's warm cadence. A healthy warm is at most one cadence plus a
         tick old when the advance comes round, so anything past that means
         the background warms have been failing; promoting it would flip the
         panel to a frame that is already hours stale, which is exactly what a
-        person sees as "the display is frozen". Pages with cadence 0 never
-        re-warm by design and are always promotable."""
+        person sees as "the display is frozen".
+
+        A page with cadence 0 is never re-warmed, so nothing keeps its saved
+        frame young: one drawn once (a display asking for the lineup's
+        frames, a send) would be promoted at every turn from then on, and
+        the dashboard would never be drawn again. Such a frame is stale
+        unless it was drawn inside the turn being sent (``window_start``,
+        the start of that dwell window)."""
         render_for = getattr(pusher, "deck_render_for", None)
         if not callable(render_for):
             return False
@@ -2722,7 +2796,7 @@ class Scheduler:
         page = next((p for p in deck.pages if p.page_id == page_id), None)
         cadence_min = page.effective_refresh_minutes(deck.refresh_interval_minutes) if page else 0
         if cadence_min <= 0:
-            return False
+            return window_start is not None and float(rendered) < window_start
         age_s = now.timestamp() - float(rendered)
         if age_s <= 2 * cadence_min * 60:
             return False
@@ -2960,6 +3034,7 @@ class Scheduler:
             # Drop the window basis too, or the gate would measure the next
             # advance from a window this manual play just superseded.
             self._rotation_last_window_start.pop(rotation.id, None)
+            self._rotation_served_ahead.pop(rotation.id, None)
         return self.compute_step_state(rotation, now)
 
     def resync_cycle(self, rotation_id: str) -> None:
@@ -2972,6 +3047,7 @@ class Scheduler:
         min-hold gate still applies."""
         with self._lock:
             self._rotation_last_step.pop(rotation_id, None)
+            self._rotation_served_ahead.pop(rotation_id, None)
 
     def clear_anchor_override(self, rotation_id: str) -> None:
         """Drop any manual override for ``rotation_id``. Used by tests
@@ -2996,10 +3072,29 @@ class Scheduler:
                 # rather than waiting for the next transition.
                 with self._lock:
                     self._rotation_last_step.pop(rotation.id, None)
+                    self._rotation_served_ahead.pop(rotation.id, None)
+                    self._cycle_ahead_at.pop(rotation.id, None)
                 continue
             state = self.compute_step_state(rotation, now)
+            with self._lock:
+                self._cycle_ahead_at.pop(rotation.id, None)
+                served_ahead = self._rotation_served_ahead.get(rotation.id)
+                if served_ahead is not None and (
+                    state is None or state.step_started_at.timestamp() > served_ahead
+                ):
+                    # That window is over (or the record went dormant).
+                    self._rotation_served_ahead.pop(rotation.id, None)
+                    served_ahead = None
             if state is None:
                 continue
+            if served_ahead is not None and now.timestamp() < served_ahead:
+                # The next window's step is already out, sent just before
+                # the display woke for it. Nothing more is due until that
+                # window opens, least of all the step it replaced.
+                continue
+            ahead_state = self._smart_sync_step_ahead(rotation, state, now)
+            if ahead_state is not None:
+                state = ahead_state
             # v0.48: route through the conditional / priority picker so
             # an unmet condition on the current step advances to the
             # next eligible one (scheduled mode) or so the highest-
@@ -3038,6 +3133,13 @@ class Scheduler:
             with self._lock:
                 last_step = self._rotation_last_step.get(rotation.id)
                 last_pushed_at = self._rotation_last_pushed_at.get(rotation.id)
+            if (
+                last_step == step_index
+                and served_ahead is not None
+                and served_ahead >= state.step_started_at.timestamp()
+            ):
+                # Sent ahead of this window: that was this window's fire.
+                continue
             if last_step == step_index:
                 # Same step as last fired. A rotation "rotates onto
                 # itself" (discussion #140): when a NEW dwell window for
@@ -3136,6 +3238,9 @@ class Scheduler:
                         "smart sync is waiting for a bound display to wake"
                     )
                 continue
+            if ahead_state is not None:
+                with self._lock:
+                    self._cycle_ahead_at[rotation.id] = ahead_state.step_started_at
             out.append((rotation, step_index))
         out.sort(key=lambda pair: (-pair[0].priority, pair[0].id))
         return out
@@ -3330,16 +3435,35 @@ class Scheduler:
                 return idx
         return None
 
-    def _held_device_ids(self, rotation_id: str, now: datetime) -> set[str]:
-        """Devices currently inside a manual hold for this rotation
-        (physical button / touch page-away, ``override_until`` in the
-        future). Empty when the state store isn't wired."""
+    def _lineup_overrides(self, states: dict[str, Any] | None = None) -> dict[str, str]:
+        """An override only counts while its lineup can still play on the panel."""
+        if self._deck_store is None:
+            return {}
+        if states is None:
+            states = self._hold_states()
+        out: dict[str, str] = {}
+        for device_id, state in states.items():
+            chosen = getattr(state, "lineup_override_id", None)
+            if not chosen:
+                continue
+            deck = self._deck_store.get(chosen)
+            if deck and deck.enabled and deck.pages and device_id in deck.device_ids:
+                out[device_id] = chosen
+        return out
+
+    def _hold_states(self) -> dict[str, Any]:
+        """Unlike the tick's pause snapshot, read holds and lineup selections
+        just before delivery. A manual send can land while a tick is running."""
         if self._rotation_state_store is None:
-            return set()
+            return {}
         try:
-            states = self._rotation_state_store.all()
+            return dict(self._rotation_state_store.all())
         except Exception:
-            return set()
+            return {}
+
+    def _held_device_ids(self, rotation_id: str, now: datetime) -> set[str]:
+        """Displays held by a manual send, a press or another lineup override."""
+        states = self._hold_states()
         # A hold set by a send keeps the display out of every lineup it is
         # in, not only the one recorded beside it: a display can sit in a
         # morning lineup and an evening one.
@@ -3349,7 +3473,7 @@ class Scheduler:
             if s.override_until is not None
             and now < s.override_until
             and (s.rotation_id == rotation_id or _sent_hold(s) is not None)
-        }
+        } | {d for d, selected in self._lineup_overrides(states).items() if selected != rotation_id}
 
     # -- holds set by a send (#663) --------------------------------------
 
@@ -3514,14 +3638,12 @@ class Scheduler:
         waiting = sent.minutes if sent is not None and sent.awaiting_digest else None
         return state.override_until, waiting, state.rotation_id is not None
 
-    def _sent_held(self, now: datetime) -> dict[str, SentHold]:
+    def _sent_held(
+        self, now: datetime, states: dict[str, Any] | None = None
+    ) -> dict[str, SentHold]:
         """Displays inside a hold that a send set, with what was asked."""
-        if self._rotation_state_store is None:
-            return {}
-        try:
-            states = self._rotation_state_store.all()
-        except Exception:
-            return {}
+        if states is None:
+            states = self._hold_states()
         return {
             s.device_id: sent
             for s in states.values()
@@ -3752,7 +3874,7 @@ class Scheduler:
         if result.status in ("sent", "quiet", "no_change"):
             # The dwell window this fire landed in, for the min-hold gate.
             # Read before taking the lock (``compute_step_state`` takes it).
-            fired_state = self.compute_step_state(rotation, now)
+            fired_state = self._fire_step_state(rotation, now)
             with self._lock:
                 prev_step = self._rotation_last_step.get(rotation.id)
                 self._rotation_last_step[rotation.id] = step_index
@@ -3812,6 +3934,68 @@ class Scheduler:
             return None
         return list(deck.device_ids)
 
+    def _smart_sync_predictions(
+        self, page_id: str, device_ids: list[str] | None
+    ) -> list[tuple[float, int]]:
+        """``(predicted wake, how early the last check-in was against its
+        own)`` for each trusted display smart sync can aim at. Empty when
+        there is nothing to aim at: no telemetry wired, no displays, none
+        trusted yet, or one of them stays awake."""
+        if self._device_telemetry is None:
+            return []
+        if device_ids is None:
+            # Not a bound lineup: the displays the page is bound to.
+            if self._device_ids_for_page is None:
+                return []
+            device_ids = self._device_ids_for_page(page_id)
+        if not device_ids:
+            return []
+        trusted_predictions: list[tuple[float, int]] = []
+        for device_id in device_ids:
+            entry = self._device_telemetry.get(device_id)
+            if entry is None:
+                continue
+            if entry.always_on:
+                return []
+            if not entry.is_trusted:
+                continue
+            if entry.predicted_next_wake_at is None:
+                continue
+            early_s = max(0, -(getattr(entry, "last_wake_offset_s", None) or 0))
+            trusted_predictions.append((entry.predicted_next_wake_at, early_s))
+        return trusted_predictions
+
+    def _smart_sync_step_ahead(
+        self, rotation: Rotation, state: StepState, now: datetime
+    ) -> StepState | None:
+        """The next dwell window's state, when smart sync should send that
+        window's step now, or ``None`` for the ordinary find.
+
+        That is when the display the lineup is aiming at wakes shortly
+        before the boundary (within ``SMART_SYNC_AHEAD_MAX_S``) and the
+        gate for that wake is open. The frame it fetches is then the
+        dashboard whose turn starts as it paints, and it has no reason to
+        wake again a minute later. Priority lineups are left out: they are
+        re-evaluated at the wake itself."""
+        if not rotation.smart_sync or rotation.mode == "priority":
+            return None
+        boundary = state.next_transition_at
+        boundary_ts = boundary.timestamp()
+        if boundary_ts <= now.timestamp():
+            return None
+        predictions = self._smart_sync_predictions(
+            rotation.steps[state.step_index].page_id,
+            self._lineup_target_devices(rotation.id, cycle=True),
+        )
+        if not predictions:
+            return None
+        wake, early_s = min(predictions, key=lambda pair: pair[0] - pair[1])
+        if not 0 <= boundary_ts - wake <= SMART_SYNC_AHEAD_MAX_S:
+            return None
+        if now.timestamp() + self._tick < wake - early_s - rotation.smart_sync_lead_s:
+            return None  # too soon: the frame would sit and go stale
+        return self.compute_step_state(rotation, boundary)
+
     def _smart_sync_should_wait(
         self,
         page_id: str,
@@ -3840,29 +4024,7 @@ class Scheduler:
             only delay a frame it could already have collected.
           - At least one trusted device is inside the lead window.
         """
-        if self._device_telemetry is None:
-            return False
-        if device_ids is None:
-            # Not a bound lineup: the displays the page is bound to.
-            if self._device_ids_for_page is None:
-                return False
-            device_ids = self._device_ids_for_page(page_id)
-        if not device_ids:
-            return False
-        # (predicted wake, how early the last check-in was against its own)
-        trusted_predictions: list[tuple[float, int]] = []
-        for device_id in device_ids:
-            entry = self._device_telemetry.get(device_id)
-            if entry is None:
-                continue
-            if entry.always_on:
-                return False
-            if not entry.is_trusted:
-                continue
-            if entry.predicted_next_wake_at is None:
-                continue
-            early_s = max(0, -(getattr(entry, "last_wake_offset_s", None) or 0))
-            trusted_predictions.append((entry.predicted_next_wake_at, early_s))
+        trusted_predictions = self._smart_sync_predictions(page_id, device_ids)
         if not trusted_predictions:
             # No trusted bindings: smart-sync hasn't warmed up. Fall
             # through to the natural cadence so the page still pushes
@@ -4211,8 +4373,11 @@ class Scheduler:
         if self._deck_store is not None:
             decks = {d.id: d for d in self._deck_store.all()}
 
+        chosen = self._lineup_overrides().get(device_id)
         cycles: list[CycleRecord] = []
         for rotation in self._cycle_records():
+            if chosen and chosen != rotation.id:
+                continue
             deck = decks.get(rotation.id)
             explicit = list(rotation.device_ids) or (list(deck.device_ids) if deck else [])
             device_pages: frozenset[str] | None = None
@@ -4237,6 +4402,7 @@ class Scheduler:
                         last_step=self._rotation_last_step.get(rotation.id),
                         last_pushed_at=self._rotation_last_pushed_at.get(rotation.id),
                         last_window_start=self._rotation_last_window_start.get(rotation.id),
+                        served_ahead=self._rotation_served_ahead.get(rotation.id),
                         forced=self._rotation_force_state.get(rotation.id),
                         device_pages=device_pages,
                     )
@@ -4244,6 +4410,8 @@ class Scheduler:
 
         timed: list[TimedRecord] = []
         for schedule in self._timed_records():
+            if chosen and chosen != schedule.id:
+                continue
             deck = decks.get(schedule.id)
             explicit = list(deck.device_ids) if deck is not None else []
             if explicit:
@@ -4265,6 +4433,8 @@ class Scheduler:
         home_returns: list[HomeReturnRecord] = []
         if self._deck_store is not None and self._deck_nav_store is not None:
             for deck in decks.values():
+                if chosen and chosen != deck.id:
+                    continue
                 if not deck.enabled or deck.home_timeout_minutes <= 0:
                     continue
                 if device_id not in deck.device_ids:

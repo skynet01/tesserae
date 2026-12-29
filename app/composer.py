@@ -672,11 +672,13 @@ def _parallel_fetch_plugin_data(
         # Sample mode (dev gallery): short-circuit fetch with a hand-
         # written fixture so widgets that need backends (HA, Spotify)
         # still render in /_test/widgets. Widgets without a sample
-        # fall through to their real fetch.
-        if sample:
+        # fall through to their real fetch. The gallery's standalone status
+        # block cannot stand in for a managed bar: its fetch must receive
+        # the orientation derived from the cell and the saved bar options.
+        if sample and not meta.get("managed_status_bar"):
             from app.widget_samples import get_sample
 
-            sample_data = get_sample(plugin_id)
+            sample_data = get_sample(plugin_id, gallery=True)
             if sample_data is not None:
                 sample_results[idx] = sample_data
                 continue
@@ -1145,6 +1147,11 @@ def _hydrate_page(
                 "cell": cell,
                 "plugin_id": plugin_id,
                 "resolved_options": resolved_options,
+                "managed_status_bar": (
+                    plugin_id == "tesserae_status"
+                    and status_bar_id is not None
+                    and cell.get("id") == status_bar_id
+                ),
                 "layout": layout,
                 "font_family": cell_font_family,
                 "full_bleed": full_bleed,
@@ -1289,6 +1296,27 @@ def _crop_layout(e: Any) -> dict[str, float] | None:
     }
 
 
+def _slider_value_now(e: Any, registry: PluginRegistry) -> float:
+    """The value a touch primitive is painted at. A slider bound to a bare
+    light, fan, cover or media player is painted at that entity's level in
+    the slider's own range (:func:`app.overlay_sync.slider_level`, #781);
+    everything else, and any slider whose entity cannot be read, keeps the
+    saved ``value_now``."""
+    saved = float(e.value_now)
+    if e.kind != "slider" or not e.value_key:
+        return saved
+    from app.overlay_sync import slider_key, slider_level
+
+    if slider_key(e.value_key, e.value_min, e.value_max) == e.value_key:
+        return saved  # not a level entity: no Home Assistant call at all
+    plugin = registry.get("ha_core")
+    mod = getattr(plugin, "server_module", None) if plugin is not None else None
+    if mod is None or not getattr(mod, "is_configured", lambda: False)():
+        return saved
+    level = slider_level(e.value_key, e.value_min, e.value_max, mod.get_state)
+    return saved if level is None else level
+
+
 def _build_canvas_els(
     els: list[Any],
     cw: int,
@@ -1297,6 +1325,7 @@ def _build_canvas_els(
     target_device_id: str = "",
     page_id: str = "",
     fresh: bool = False,
+    sample_widgets: bool = False,
     preview: bool = True,
 ) -> list[dict[str, Any]]:
     """Shape a canvas's elements for ``panels_compose.html``: decorations pass
@@ -1375,6 +1404,9 @@ def _build_canvas_els(
         fetch), ``sample`` (demo fallback because nothing was configured), or
         ``error``. The classification is carried into the DOM so the render
         report can tell the agent which it got."""
+        if sample_widgets:
+            # Unconfigured widget elements in Tess's preview must never read live data.
+            return raw_options, get_sample(plugin_id, gallery=True), "sample"
         opts = _resolved_options(plugin_id, raw_options)
         data = _shared_fetch(plugin_id, opts, cell_w, cell_h, element_id)
         if isinstance(data, dict) and not data.get("error"):
@@ -1553,7 +1585,7 @@ def _build_canvas_els(
                         "value_min": e.value_min,
                         "value_max": e.value_max,
                         "value_step": e.value_step,
-                        "value_now": e.value_now,
+                        "value_now": _slider_value_now(e, registry),
                         # Whether the firmware will draw it: only primitives the
                         # frame spec carries. The rest (a button with no action)
                         # are painted here even for a device that draws its own
@@ -1637,6 +1669,7 @@ def _render_canvas(
     target_device_id: str = "",
     page_id: str = "",
     fresh: bool = False,
+    sample_widgets: bool = False,
     preview: bool = True,
     live: dict[str, Any] | None = None,
 ) -> str:
@@ -1668,6 +1701,7 @@ def _render_canvas(
         target_device_id=target_device_id,
         page_id=page_id,
         fresh=fresh,
+        sample_widgets=sample_widgets,
         preview=preview,
     )
     return render_template(
@@ -2160,6 +2194,7 @@ def compose_preview(page_id: str) -> WerkzeugResponse:
 
     if not cache_path.exists():
         from app import preview_cache
+        from app.renderer import active_browser_pool
 
         preview_cache.submit(
             key=f"{page_id}__{token}",
@@ -2169,7 +2204,7 @@ def compose_preview(page_id: str) -> WerkzeugResponse:
             height=height,
             cache_path=cache_path,
             thumb_max=PREVIEW_MAX_DIM,
-            pool=current_app.config.get("BROWSER_POOL"),
+            pool=active_browser_pool(current_app),
             timezone_id=_preview_timezone_id(),
         )
         # Not ready yet: tell the client to fall back to the iframe now, and
@@ -2182,6 +2217,7 @@ def compose_preview(page_id: str) -> WerkzeugResponse:
     mtime = cache_path.stat().st_mtime
     if refresh_after is not None and refresh_after > 0 and time.time() - mtime > refresh_after:
         from app import preview_cache
+        from app.renderer import active_browser_pool
 
         preview_cache.submit(
             key=f"{page_id}__{token}",
@@ -2191,7 +2227,7 @@ def compose_preview(page_id: str) -> WerkzeugResponse:
             height=height,
             cache_path=cache_path,
             thumb_max=PREVIEW_MAX_DIM,
-            pool=current_app.config.get("BROWSER_POOL"),
+            pool=active_browser_pool(current_app),
             force=True,
             timezone_id=_preview_timezone_id(),
         )
@@ -2315,6 +2351,7 @@ def _panel_preview_response(page_id: str) -> Response:
     comp_path = cache_dir / f"{prefix}__{token}.png"
     if not comp_path.exists():
         from app import preview_cache
+        from app.renderer import active_browser_pool
 
         preview_cache.submit(
             key=f"{prefix}__{token}",
@@ -2323,7 +2360,7 @@ def _panel_preview_response(page_id: str) -> Response:
             width=width,
             height=height,
             cache_path=comp_path,
-            pool=current_app.config.get("BROWSER_POOL"),
+            pool=active_browser_pool(current_app),
             timezone_id=_preview_timezone_id(),
             # Leading "&": the queue appends this to "?w=..&h=..". Without it
             # the height read "240device_id=..", the size was dropped and the
@@ -2553,9 +2590,9 @@ def test_render() -> str:
     # three movement themes bauhaus / destijl / brutalist).
     theme_id = request.args.get("theme") or "light"
     # ?style=<id> picks one of the orthogonal Spectra style blocks
-    # (standard / display / editorial / mono / elegant / condensed, plus
+    # (standard / bento / display / editorial / mono / elegant / condensed, plus
     # the three movement styles bauhaus / destijl / brutalist).
-    style_id = request.args.get("style") or "standard"
+    style_id = request.args.get("style") or "bento"
 
     # ?fragment=<id> renders a single declared fragment of the widget
     # (``ctx.cell.fragment``); defaults to "full". Validated against the
@@ -2606,6 +2643,16 @@ def test_render() -> str:
         except (json.JSONDecodeError, ValueError):
             cell_options = {}
 
+    if sample_mode and plugin_id == "countdown_date" and not cell_options.get("target_date"):
+        from datetime import date, timedelta
+
+        cell_options["target_date"] = (date.today() + timedelta(days=28)).isoformat()
+        cell_options.setdefault("label", "Spring festival")
+    if sample_mode and plugin_id == "webpage" and not cell_options:
+        from app.widget_samples import webpage_sample_options
+
+        cell_options = webpage_sample_options()
+
     if dim_w is not None or dim_h is not None:
         try:
             cell_w = clamp_screenshot_dim(int(dim_w))  # type: ignore[arg-type]
@@ -2653,6 +2700,7 @@ def test_render() -> str:
 _MATRIX_THEMES: Final[list[dict[str, str]]] = [
     {"id": "light", "label": "Light", "group": "Spectra"},
     {"id": "dark", "label": "Dark", "group": "Spectra"},
+    {"id": "paper", "label": "Paper", "group": "Spectra"},
     {"id": "high-contrast", "label": "High contrast", "group": "Spectra"},
     {"id": "sepia", "label": "Sepia", "group": "Spectra"},
     {"id": "nord", "label": "Nord", "group": "Spectra"},
@@ -2662,6 +2710,7 @@ _MATRIX_THEMES: Final[list[dict[str, str]]] = [
     {"id": "brutalist", "label": "Brutalist", "group": "Movement"},
 ]
 _MATRIX_STYLES: Final[list[dict[str, str]]] = [
+    {"id": "bento", "label": "Bento"},
     {"id": "standard", "label": "Standard"},
     {"id": "display", "label": "Display"},
     {"id": "editorial", "label": "Editorial"},
@@ -2678,8 +2727,8 @@ _MATRIX_STYLES: Final[list[dict[str, str]]] = [
 def test_theme_style_matrix() -> str:
     """Theme × style coverage matrix for one widget at a time.
 
-    19 themes × 9 styles = 171 iframes, lazy-loaded, so opening this page
-    doesn't fire 171 fetches up front. Each iframe drives ``/_test/render``
+    The matrix lazy-loads one iframe per combination, so opening this page
+    doesn't fetch every cell up front. Each iframe drives ``/_test/render``
     with one ``(theme, style)`` pair so the combinations get eyeballed
     instead of trusted on faith. Dev-only, guarded behind debug/testing
     the same way ``/_test/widgets`` is.
@@ -2862,7 +2911,7 @@ def _parse_preview_args() -> dict[str, Any]:
     agree on defaults + validation."""
     widget_id = request.args.get("widget") or ""
     theme_id = request.args.get("theme") or "light"
-    style_id = request.args.get("style") or "standard"
+    style_id = request.args.get("style") or "bento"
     locale_id = request.args.get("locale") or ""
     if locale_id not in _preview_locale_ids():
         locale_id = ""

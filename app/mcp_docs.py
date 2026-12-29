@@ -188,7 +188,12 @@ TOUCH PRIMITIVES (button / switch / slider / stepper -- the DEFAULT for interact
     {"kind":"switch",  <box>, "label":"Desk", "value_key":"ha:<entity>", "state":"on"|"off"?} -- taps
       toggle the bound entity and reflect its live state (no on_tap; the toggle is derived).
     {"kind":"slider",  <box>, "axis":"x"|"y", "value_key":"ha:<entity>[:<attr>]",
-      "value_min":0, "value_max":100, "value_step":5} -- drag sets the bound value.
+      "value_min":0, "value_max":100, "value_step":5} -- drag sets the bound value. A bare
+      "ha:light.<x>" reads the light's brightness scaled to value_min..value_max (value_min while
+      off); fan / cover / media_player read percentage / position / volume the same way. For any
+      other entity give the attribute, unscaled: "ha:climate.den:attributes.temperature". The drag's
+      action is on_slide, e.g. {"axis":"x","action":{"action":"ha","domain":"light",
+      "service":"turn_on","data":{"entity_id":"light.<x>","brightness_pct":"{value}"}}}.
     {"kind":"stepper", <box>, "value_key":"ha:<entity>", "value_min":0, "value_max":30, "value_step":1}.
   On-device: a touch panel running the touch-v3 firmware draws the control itself (and only there is
   the rect blank in the frame); anywhere else the composition carries a painted control that simply
@@ -208,7 +213,9 @@ TOUCH PRIMITIVES (button / switch / slider / stepper -- the DEFAULT for interact
   markup should carry data-touch-id="<stable-name>" so the id survives markup edits -- an
   unpinned markup region gets a content-hash id that can churn, silently downgrading its instant
   feedback to a plain invert. Harmless and ignored on v1 panels, so add it whenever you author
-  interactive code-element markup.
+  interactive code-element markup. On protocol v2, data-touch-feedback="none" on a tap or
+  swipe target skips its temporary colour inversion. The action still runs. Slider feedback
+  is unchanged. Omit the attribute for the usual feedback.
   VERIFY with render_report(): tap_regions lists every region that rendered (with its stable
   touch_id when pinned), tap_dangling lists unresolved @name refs, and tap_invalid lists regions
   whose action would NOT dispatch (with the box + gesture + reason). A region in tap_regions was
@@ -296,9 +303,9 @@ LAY OUT BY INTENT, NOT PIXELS:
 MATCH THE HARDWARE:
   list_devices() reports each panel's colour capability (color_mode, the renderable palette as hex,
   and a "mono" flag). The panel does NOT paint only those raw inks: the renderer dithers the
-  full-colour composition down to them (Floyd-Steinberg error diffusion), so rich colours,
-  gradients, and photos reproduce as blended approximations -- a red+yellow dither reads as orange
-  at panel DPI. So DESIGN IN FULL COLOUR; don't flatten a layout to the handful of pure palette inks
+  full-colour composition down to them, so rich colours, gradients, and photos reproduce as
+  blended approximations. A red+yellow dither reads as orange at panel DPI.
+  So DESIGN IN FULL COLOUR; don't flatten a layout to the handful of pure palette inks
   (that's the common mistake -- it throws away everything dithering buys you and looks poster-flat).
   Two caveats: (1) reserve exact palette hex for FINE detail -- thin text, hairline rules, small
   icons -- where dithering reads as speckle; (2) honour the "mono" flag, going grayscale only on a
@@ -412,6 +419,8 @@ comes out looking unfinished. Set all four:
   large area -- backgrounds, card fills, headers, chart bands -- and keep the pure inks for type,
   hairlines and icons, which are the only places a dither shows as speckle. Anything between two
   of the listed colours also renders; the named ones are simply the mixes that land predictably.
+  For PicPak Chroma 16 Photo mode, use the 16 profile shades in "colors" for fills even
+  though "gamut" remains "bwry_4" and "blends" is empty. Keep text high contrast.
   Give a page one accent doing one job, and check any colour you are unsure of with
   render_preview. On a "mono" panel drop colour entirely and carry hierarchy with weight, size
   and space.
@@ -682,6 +691,11 @@ areas -- card and panel fills, headers, chart bands, backgrounds -- where the
 dither averages out and reads as the colour rather than as speckle. A colour
 that is neither still renders, dithered to whatever is nearest, so use one
 deliberately and check it with render_preview.
+
+In PicPak Chroma 16 Photo mode, "gamut" stays "bwry_4". Choose from 16
+shades in "colors" from the active "picpak_chroma" profile. These hexes
+estimate the printed shades. The photo encoder can still dither them,
+so use high contrast for small text and icons.
 
 "touch": true appears on panels with a touch digitizer (e.g. the Seeed
 reTerminal E1003). On those, the on_tap / on_swipe / on_slide actions you

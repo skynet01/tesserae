@@ -97,6 +97,31 @@ def test_bundled_hardware_loads_against_real_protocols(
     assert sku.manifest["vendor"] == "Seeed Studio"
 
 
+def test_ee02_kits_share_frames_but_have_distinct_ota_kinds(
+    tmp_path: Path, device_schema_path: Path, hardware_schema_path: Path
+) -> None:
+    registry = device_loader.discover(
+        REPO_ROOT / "devices",
+        schema_path=device_schema_path,
+        data_root=tmp_path,
+        hardware_dir=REPO_ROOT / "hardware",
+        hardware_schema_path=hardware_schema_path,
+    )
+    kit = registry.devices["seeed_ee02_709"]
+    large = registry.devices["seeed_ee02"]
+    assert kit.id != large.id
+    assert kit.kind_of is None and large.kind_of is None
+    assert "7.09" in kit.display_name and "13.3" in large.display_name
+    assert kit.manifest["protocol_config"]["model_header"] == "Seeed_EE02_709"
+    assert kit.manifest["_catalog_entry"]["protocol"] == "esp32_client"
+    assert kit.renderer_ids == large.renderer_ids == ["esp32_bin"]
+    assert kit.panel is not None
+    assert (kit.panel["w"], kit.panel["h"]) == (1200, 1600)
+    assert (kit.panel["native_w"], kit.panel["native_h"]) == (1200, 1600)
+    assert kit.panel["orientation"] == "portrait"
+    assert kit.panel["gamut"] == "spectra_6"
+
+
 def test_xiao_75_c3_panel_is_its_own_kind_sharing_the_mono_wire_contract(
     tmp_path: Path, device_schema_path: Path, hardware_schema_path: Path
 ) -> None:
@@ -230,6 +255,42 @@ def test_lilygo_t5s3_pro_is_its_own_kind_sharing_the_papers3_wire_contract(
     assert t5.manifest.get("touch") is not True
 
 
+def test_lilygo_t5s3_epd47_is_its_own_kind_sharing_the_papers3_wire_contract(
+    tmp_path: Path, device_schema_path: Path, hardware_schema_path: Path
+) -> None:
+    """The T5 4.7" E-Paper S3 V2.4 drives the same ED047TC1 glass as the
+    PaperS3 and the T5 S3 Pro and packs the identical 4-bpp frame, used
+    landscape. Its panel control sits behind a 74HCT4094, not the Pro's
+    TPS65185, so the firmware images differ and it is its own kind (the kind
+    names the OTA lineage), never inferred from a relay self-report."""
+    registry = device_loader.discover(
+        REPO_ROOT / "devices",
+        schema_path=device_schema_path,
+        data_root=tmp_path,
+        hardware_dir=REPO_ROOT / "hardware",
+        hardware_schema_path=hardware_schema_path,
+    )
+    assert registry.errors == []
+
+    board = registry.devices["lilygo_t5s3_epd47"]
+    pro = registry.devices["lilygo_t5s3_pro"]
+    papers3 = registry.devices["m5stack_papers3"]
+
+    assert len({board.id, pro.id, papers3.id}) == 3
+    assert board.kind_of is None
+
+    assert board.manifest["_catalog_entry"]["protocol"] == "esp32_client"
+    assert board.manifest["renderers"] == papers3.manifest["renderers"] == ["esp32_gray_bin"]
+    assert board.panel is not None
+    assert (board.panel["w"], board.panel["h"]) == (960, 540)
+    assert board.panel["orientation"] == "landscape"
+    assert board.panel["gamut"] == "gray_16"
+    assert board.panel["w"] * board.panel["h"] // 2 == 259200
+
+    assert board.manifest["_catalog_entry"]["auto_select"] is False
+    assert board.manifest.get("touch") is not True
+
+
 def test_kobo_colour_readers_take_the_kaleido_png_renderer_first(
     tmp_path: Path, hardware_schema_path: Path, device_schema_path: Path
 ) -> None:
@@ -313,13 +374,17 @@ def test_papermono_is_its_own_kind_sharing_the_sticky_wire_contract(
     # Touch wake (#327) is a GT911 mode: the Sticky and the E1003 offer it,
     # the PaperMono's FocalTech controller has no such mode and never sees it.
     sticky_ext = sticky.manifest["config_schema"]
+    assert sticky_ext["skip_sd_card"]["default"] is False
+    assert sticky.validate_config({"sleep_interval_s": 300, "skip_sd_card": True}) == (True, None)
+    assert not sticky.validate_config({"sleep_interval_s": 300, "skip_sd_card": "yes"})[0]
     assert sticky_ext["touch_wake"]["type"] == "select"
     assert sticky_ext["touch_wake"]["default"] == "tap"
-    assert [c["value"] for c in sticky_ext["touch_wake"]["choices"]] == ["tap", "gesture"]
+    assert [c["value"] for c in sticky_ext["touch_wake"]["choices"]] == ["tap", "gesture", "button"]
+    assert sticky.validate_config({"sleep_interval_s": 300, "touch_wake": "button"}) == (True, None)
     assert "touch_wake" not in ext
     e1003 = registry.devices["seeed_reterminal_e1003"]
     assert e1003.manifest["config_schema"]["touch_wake"]["default"] == "tap"
-    # The shared validator accepts the two modes and nothing else.
+    # The shared validator rejects unknown wake modes.
     assert sticky.validate_config({"sleep_interval_s": 300, "touch_wake": "gesture"}) == (
         True,
         None,
@@ -687,3 +752,126 @@ def test_waveshare_touch_lcd_4_is_a_lit_colour_glass(
     assert wide.kind_of is None and wide.manifest.get("touch") is True
     assert kind_protocol(wide) == kind_protocol(registry.devices["esp32_client"])
     assert native_routes._glass(wide) == (1280, 800, 0)
+
+
+def test_guition_v1_is_a_manual_colour_touch_panel(
+    tmp_path: Path, device_schema_path: Path, hardware_schema_path: Path
+) -> None:
+    """Matching dimensions alone cannot identify the original Guition LCD."""
+    from app import native_routes
+    from app.device_service import kind_protocol
+
+    registry = device_loader.discover(
+        REPO_ROOT / "devices",
+        schema_path=device_schema_path,
+        data_root=tmp_path,
+        hardware_dir=REPO_ROOT / "hardware",
+        hardware_schema_path=hardware_schema_path,
+    )
+    assert registry.errors == []
+    board = registry.devices["guition_jc8012p4a1_v1"]
+    assert board.kind_of is None
+    assert kind_protocol(board) == kind_protocol(registry.devices["esp32_client"])
+    assert board.manifest["_catalog_entry"]["auto_select"] is False
+    assert board.manifest.get("touch") is True
+    assert board.panel is not None
+    assert board.panel["orientation"] == "landscape"
+    assert board.panel["gamut"] == "rgb16"
+    assert native_routes._glass(board) == (1280, 800, 0)
+
+
+def test_two_unseen_lit_boards_are_manual_colour_glasses(
+    tmp_path: Path, device_schema_path: Path, hardware_schema_path: Path
+) -> None:
+    """The Guition ESP32-S3-4848S040 is a 4 inch square lit touch glass, the
+    same size as the Waveshare one. It is chosen by hand and never inferred."""
+    from app import native_routes
+    from app.device_service import kind_protocol
+
+    registry = device_loader.discover(
+        REPO_ROOT / "devices",
+        schema_path=device_schema_path,
+        data_root=tmp_path,
+        hardware_dir=REPO_ROOT / "hardware",
+        hardware_schema_path=hardware_schema_path,
+    )
+    assert registry.errors == []
+    board = registry.devices["guition_esp32s3_4848s040"]
+    assert board.kind_of is None
+    assert kind_protocol(board) == kind_protocol(registry.devices["esp32_client"])
+    assert board.manifest["_catalog_entry"]["auto_select"] is False
+    assert board.manifest.get("touch") is True
+    assert board.panel is not None
+    assert board.panel["gamut"] == "rgb16"
+    assert native_routes._glass(board) == (480, 480, 0)
+    # The Elecrow CrowPanel Advance 7.0, a wide one of the same kind.
+    wide = registry.devices["elecrow_crowpanel_advance_70"]
+    assert wide.kind_of is None and wide.manifest.get("touch") is True
+    assert kind_protocol(wide) == kind_protocol(registry.devices["esp32_client"])
+    assert wide.manifest["_catalog_entry"]["auto_select"] is False
+    assert native_routes._glass(wide) == (800, 480, 0)
+
+
+def test_crowpanel_70_basic_is_a_manual_colour_glass_with_no_ota(
+    tmp_path: Path, device_schema_path: Path, hardware_schema_path: Path
+) -> None:
+    """The Elecrow CrowPanel 7.0 (the Basic one) is a lit touch glass the size
+    of the Advance 7.0 and a different board: it has a kind of its own, is
+    chosen by hand, and says that its 4 MB of flash take no update over the
+    air."""
+    from app import native_routes
+    from app.device_service import kind_protocol
+
+    registry = device_loader.discover(
+        REPO_ROOT / "devices",
+        schema_path=device_schema_path,
+        data_root=tmp_path,
+        hardware_dir=REPO_ROOT / "hardware",
+        hardware_schema_path=hardware_schema_path,
+    )
+    assert registry.errors == []
+    board = registry.devices["elecrow_crowpanel_70"]
+    assert board.kind_of is None
+    assert kind_protocol(board) == kind_protocol(registry.devices["esp32_client"])
+    entry = board.manifest["_catalog_entry"]
+    assert entry["auto_select"] is False
+    assert board.manifest.get("touch") is True
+    assert board.panel is not None
+    assert board.panel["orientation"] == "landscape"
+    assert board.panel["gamut"] == "rgb16"
+    assert native_routes._glass(board) == (800, 480, 0)
+    # Its own build, never the Advance's, and no promise of an update over the air.
+    said = json.loads(Path(entry["file"]).read_text(encoding="utf-8"))["description"]
+    assert "`elecrow-crowpanel-70`" in said
+    assert "elecrow-crowpanel-advance-70" not in said
+    assert "no firmware updates over the air" in said
+    assert registry.devices["elecrow_crowpanel_advance_70"] is not board
+
+
+def test_status_led_switch_is_limited_to_supported_boards(
+    tmp_path: Path, device_schema_path: Path, hardware_schema_path: Path
+) -> None:
+    registry = device_loader.discover(
+        REPO_ROOT / "devices",
+        schema_path=device_schema_path,
+        data_root=tmp_path,
+        hardware_dir=REPO_ROOT / "hardware",
+        hardware_schema_path=hardware_schema_path,
+    )
+    assert registry.errors == []
+    for name in (
+        "seeed_reterminal_e1001",
+        "seeed_reterminal_e1001_gray",
+        "seeed_reterminal_e1002",
+        "seeed_reterminal_e1003",
+        "seeed_reterminal_e1004",
+        "m5stack_papermono",
+    ):
+        board = registry.devices[name]
+        assert board.config_schema["status_led_enabled"]["default"] is True
+        assert board.validate_config({"sleep_interval_s": 300, "status_led_enabled": False}) == (
+            True,
+            None,
+        )
+        assert not board.validate_config({"sleep_interval_s": 300, "status_led_enabled": "no"})[0]
+    assert "status_led_enabled" not in registry.devices["seeed_reterminal_sticky"].config_schema

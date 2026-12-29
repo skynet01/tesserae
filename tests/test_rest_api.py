@@ -68,6 +68,26 @@ def _issue_pairing(app) -> str:
 # -- register ----------------------------------------------------------
 
 
+def test_avalue_epd_42s_registers_with_native_gray16_png(app: Flask) -> None:
+    """The Android client uses the generic REST flow but needs a grey PNG."""
+    client = app.test_client()
+    _sign_in(client)
+    response = client.post(
+        "/api/v1/device/register",
+        headers={"X-Pairing-Code": _issue_pairing(app)},
+        json={"device_id": "sign", "kind": "avalue_epd_42s", "format": "png"},
+    )
+    assert response.status_code == 201, response.get_data(as_text=True)
+    device = app.config["DEVICE_REGISTRY"].get("sign")
+    assert device.renderer_ids == ["trmnl_png_gray16__sign"]
+    panel = device.panel
+    assert panel is not None
+    assert (panel["w"], panel["h"]) == (2880, 2160)
+    assert (panel["native_w"], panel["native_h"]) == (2880, 2160)
+    assert panel["orientation"] == "landscape"
+    assert panel["gamut"] == "gray_16"
+
+
 def test_register_with_dims_and_gamut_persists_panel_override(app: Flask) -> None:
     """v0.69.1 (issue #41): a generic CircuitPython register with
     ``panel_w`` + ``panel_h`` + ``gamut`` in the body overrides the
@@ -1670,6 +1690,48 @@ def test_frame_returns_content_location_on_200(app: Flask) -> None:
     assert resp.get_json()["url"] == resp.headers["Content-Location"]
 
 
+def _frame_url_with_public_url(app: Flask, host: str | None) -> str:
+    client = app.test_client()
+    _sign_in(client)
+    code = _issue_pairing(app)
+    resp = _register_via_api(client, code=code, device_id="bedroom_pico")
+    token = resp.get_json()["device_token"]
+    app.config["SETTINGS_STORE"].patch_section(
+        "app", {"public_url": "https://tesserae.example.org"}
+    )
+    app.config["PUSH_MANAGER"]._latest_renders["bedroom_pico"] = {
+        "digest": "def456",
+        "ext": "png",
+        "filename": "def456.png",
+        "renderer_id": "circuitpython_png",
+        "timestamp": time.time(),
+        "composition_digest": "comp456",
+    }
+    resp = client.get(
+        "/api/v1/device/bedroom_pico/frame",
+        headers={"Authorization": f"Bearer {token}"},
+        base_url=f"http://{host}" if host else None,
+    )
+    assert resp.status_code == 200
+    assert resp.get_json()["url"] == resp.headers["Content-Location"]
+    return str(resp.get_json()["url"])
+
+
+def test_frame_url_is_the_polled_address_when_public_url_names_a_proxy(app: Flask) -> None:
+    """A display that polls the server's own address is sent back to that
+    address for its picture, not to the Public URL: the proxy there may
+    answer with a sign-in page."""
+    url = _frame_url_with_public_url(app, "192.168.1.50:8765")
+    assert url.startswith("http://192.168.1.50:8765/renders/def456.png")
+
+
+def test_frame_url_keeps_public_url_for_a_device_that_polls_it(app: Flask) -> None:
+    """A device that came in on the Public URL's host keeps the Public URL,
+    scheme and port included, as before."""
+    url = _frame_url_with_public_url(app, "tesserae.example.org")
+    assert url.startswith("https://tesserae.example.org/renders/def456.png")
+
+
 # -- status ------------------------------------------------------------
 
 
@@ -2924,6 +2986,92 @@ def test_next_poll_s_ignores_sleep_through_when_quiet_never_ends(app: Flask) -> 
     assert _poll_after_status(app, client, token) == 300
 
 
+def _poll_at(
+    app: Flask,
+    monkeypatch: pytest.MonkeyPatch,
+    now_iso: str,
+    *,
+    touch_off: bool = False,
+    **config: Any,
+) -> int:
+    """``next_poll_s`` for a check-in at ``now_iso`` (UTC), with the quiet
+    hours of #797: 21:30 to 07:55 every day, and Sunday quiet all day."""
+    import datetime as dt
+
+    now = dt.datetime.fromisoformat(now_iso).replace(tzinfo=ZoneInfo("UTC"))
+
+    class FixedDateTime(dt.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz)
+
+    client, token = _paired_client(app)
+    _set_device_config(app, "poll_panel", **config)
+    app.config["SETTINGS_STORE"].patch_section(
+        "app",
+        {
+            "timezone": "UTC",
+            "quiet_hours_enabled": True,
+            "quiet_hours_start": "21:30",
+            "quiet_hours_end": "07:55",
+            "quiet_hours_all_day": ["sun"],
+            "quiet_hours_sleep": True,
+            "quiet_hours_touch_off": touch_off,
+        },
+    )
+    monkeypatch.setattr(dt, "datetime", FixedDateTime)
+    monkeypatch.setattr(time, "time", lambda: now.timestamp())
+    return _poll_after_status(app, client, token)
+
+
+@pytest.mark.parametrize(
+    ("now", "interval_s", "expected_s"),
+    [
+        # Saturday morning, a day's sleep: Monday 07:56:30, not Sunday 08:00.
+        ("2026-01-17T08:00:00", 86400, 47 * 3600 + 56 * 60 + 30),
+        # A quarter past nine in the evening, half an hour's sleep.
+        ("2026-01-15T21:15:00", 1800, 10 * 3600 + 41 * 60 + 30),
+        # Inside the window, a sleep that ends inside the next one.
+        ("2026-01-15T07:00:00", 86400, 24 * 3600 + 56 * 60 + 30),
+        # The wake is outside the window, before it and after it.
+        ("2026-01-15T21:15:00", 600, 600),
+        ("2026-01-15T21:15:00", 43200, 43200),
+    ],
+)
+def test_next_poll_s_moves_a_wake_out_of_quiet_hours(
+    app: Flask, monkeypatch: pytest.MonkeyPatch, now: str, interval_s: int, expected_s: int
+) -> None:
+    """#797: the display checked in before the window and was told to wake
+    inside it, on a day its Wi-Fi was off."""
+    assert _poll_at(app, monkeypatch, now, sleep_interval_s=interval_s) == expected_s
+
+
+def test_a_change_sent_just_before_quiet_hours_is_still_collected(
+    app: Flask, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The lineup changes at 21:29:30 and the display is called back 70 s
+    later, in the first minute of the window: it wakes for that picture."""
+    from datetime import UTC, datetime
+
+    event = _StubEvent(in_seconds=0)
+    event.scheduled_at = datetime(2026, 1, 15, 21, 29, 30, tzinfo=UTC)
+    app.config["SCHEDULER"] = _StubScheduler([event])
+    assert _poll_at(app, monkeypatch, "2026-01-15T21:15:00", sleep_interval_s=1800) == 940
+
+
+@pytest.mark.parametrize(
+    ("touch_enabled", "expected_s"), [(True, 1800), (False, 10 * 3600 + 41 * 60 + 30)]
+)
+def test_a_touch_panel_checks_in_once_to_be_told_touch_is_off(
+    app: Flask, monkeypatch: pytest.MonkeyPatch, touch_enabled: bool, expected_s: int
+) -> None:
+    """Touch off is delivered by a wake inside the window, so a window that
+    asks for it keeps that wake, on a panel whose touch is on."""
+    config = {"sleep_interval_s": 1800, "touch_enabled": touch_enabled}
+    poll = _poll_at(app, monkeypatch, "2026-01-15T21:15:00", touch_off=True, **config)
+    assert poll == expected_s
+
+
 # -- #327: touchscreen off inside a quiet window ---------------------------
 
 
@@ -2973,7 +3121,9 @@ def test_status_reports_touch_off_inside_a_quiet_window_that_asks(app: Flask) ->
     _set_device_config(app, "poll_panel", touch_enabled=True)
     _quiet_touch_off(app, touch_off=True)
 
-    assert _status_config(client, token)["touch_enabled"] is False
+    config = _status_config(client, token)
+    assert config["touch_enabled"] is False
+    assert config["touch_quiet"] is True
     stored = app.config["SETTINGS_STORE"].get_section("devices")["poll_panel"]
     assert stored["touch_enabled"] is True
 
@@ -2993,7 +3143,9 @@ def test_status_keeps_touch_on_outside_the_quiet_window(app: Flask) -> None:
     _set_device_config(app, "poll_panel", touch_enabled=True)
     _quiet_touch_off(app, touch_off=True, inside=False)
 
-    assert _status_config(client, token)["touch_enabled"] is True
+    config = _status_config(client, token)
+    assert config["touch_enabled"] is True
+    assert "touch_quiet" not in config
 
 
 def test_status_leaves_touch_alone_on_an_always_on_panel(app: Flask) -> None:
@@ -3520,3 +3672,197 @@ def test_a_button_frame_request_marks_the_wake_for_smart_sync(app: Flask) -> Non
     )
     stamped = telemetry.get("bedroom_pico").button_wake_at
     assert stamped is not None and before <= stamped <= time.time()
+
+
+_USB = "/settings/devices/usb"
+_BOARD = {"kind": "seeed_reterminal_e1002", "mac": "02:11:22:bb:cc:ee"}
+
+
+def _usb_register(client, code, **fields):
+    return client.post(
+        "/api/v1/device/register",
+        headers={"X-Pairing-Code": code},
+        json={
+            **_BOARD,
+            "device_id": "reTerminal_E1002_bbccee",
+            "panel_w": 800,
+            "panel_h": 480,
+            **fields,
+        },
+    )
+
+
+@pytest.mark.parametrize("welcome,success", [(True, True), (True, False), (False, True)])
+def test_usb_first_wake(app, monkeypatch, welcome, success):
+    from types import SimpleNamespace
+
+    client = app.test_client()
+    _sign_in(client)
+    app.config["BASE_URL_FN"] = lambda: "http://192.168.1.22:8765"
+    html = client.get(_USB + "?from=onboarding", follow_redirects=True).get_data(as_text=True)
+    assert "192.168.1.22:8765" in html and "onboarding/agent" in html
+    calls = []
+
+    def send(page_id, *, device_ids):
+        calls.append((page_id, device_ids))
+        if not success:
+            raise RuntimeError("render failure")
+        return SimpleNamespace(status="sent", composition_digest="a" * 64)
+
+    monkeypatch.setattr(app.config["PUSH_MANAGER"], "push", send)
+    issued = client.post(_USB + "/pair", json={**_BOARD, "welcome": welcome})
+    assert issued.status_code == 200, issued.json
+    assert issued.cache_control.no_store
+    code = issued.json["code"]
+    ticket = issued.json["ticket"]
+
+    def status():
+        response = client.post(_USB + "/status", json={"ticket": ticket})
+        assert response.status_code == 200
+        assert "code" not in response.json and "ticket" not in response.json
+        return response.json
+
+    assert not status()["registered"]
+    assert not app.config["PAIRING_STORE"].list_pending()
+    assert _usb_register(client, code, mac="021122bbccef").status_code == 403
+    assert _usb_register(client, code, kind="esp32_client").status_code == 403
+    response = _usb_register(client, code, mac="021122BBCCEE")
+    assert response.status_code == 201, response.json
+    assert status()["registered"] and not status()["connected"]
+    assert _usb_register(client, code).status_code == 403
+    assert client.post(_USB + "/pair", json=_BOARD).status_code == 409
+    device = response.json["device_id"]
+    url = f"/api/v1/device/{device}/frame"
+    assert client.get(url).status_code == 401
+    assert not calls
+    for _ in range(2):
+        assert (
+            client.get(
+                url, headers={"Authorization": "Bearer " + response.json["device_token"]}
+            ).status_code
+            == 204
+        )
+    state = status()
+    assert state["connected"] and state["display"]
+    assert state["frame"] == ("off" if not welcome else "sent" if success else "failed")
+    assert len(calls) == int(welcome)
+    if welcome:
+        page_id, targets = calls[0]
+        assert targets == {device}
+        assert page_id in state["dashboard"]
+        page = app.config["PAGE_STORE"].get(page_id)
+        assert page.device_ids == [device] and any(
+            cell.plugin == "date_scenic" for cell in page.cells
+        )
+    else:
+        assert state["dashboard"] is None
+
+
+def test_usb_setup_guardrails(app):
+    client = app.test_client()
+    _sign_in(client)
+    other = app.test_client()
+    assert other.post(_USB + "/pair", json=_BOARD).status_code in (302, 401, 403)
+    for body in [
+        {**_BOARD, "kind": "pico_bin_client"},
+        {**_BOARD, "mac": "00:00:00:00:00:00"},
+        {},
+        None,
+    ]:
+        assert client.post(_USB + "/pair", json=body).status_code in (400, 422)
+    pair = client.post(_USB + "/pair", json=_BOARD).json
+    newer = client.post(_USB + "/pair", json=_BOARD).json
+    assert client.post(_USB + "/status", json={"ticket": pair["ticket"]}).status_code == 410
+    assert _usb_register(client, pair["code"]).status_code == 403
+    assert (
+        client.post(_USB + "/status", json={"ticket": newer["ticket"], "cancel": True}).status_code
+        == 410
+    )
+    assert _usb_register(client, newer["code"]).status_code == 403
+    pair = client.post(_USB + "/pair", json=_BOARD).json
+    assert (
+        _register_via_api(client, code=_issue_pairing(app), device_id="kitchen").status_code == 201
+    )
+    assert _usb_register(client, pair["code"], device_id="kitchen").status_code == 409
+    assert (
+        client.post(_USB + "/status", json={"ticket": pair["ticket"]}).json["frame"] == "conflict"
+    )
+
+
+_CONTINUE = "/api/v1/usb/continue"
+_LAN = "http://192.168.1.23:8765"
+
+
+def test_usb_link_pairs_one_display_without_sharing_admin_session(app):
+    admin = app.test_client()
+    _sign_in(admin)
+    guest = app.test_client()
+    assert guest.post(_USB + "/link", json={"server": _LAN}).status_code in (302, 401, 403)
+    for server in (
+        "http://a b",
+        "http://user@host",
+        _LAN + "/other",
+        "ftp://host",
+        "http://host:99999",
+        None,
+    ):
+        assert admin.post(_USB + "/link", json={"server": server}).status_code == 400
+    landing = guest.get(_CONTINUE)
+    assert landing.status_code == 200 and landing.cache_control.no_store
+    issued = admin.post(_USB + "/link", json={"server": _LAN, "welcome": False})
+    assert issued.cache_control.no_store and issued.json["path"] == _CONTINUE
+    ticket = {"ticket": issued.json["ticket"]}
+    assert guest.post(_USB + "/status", json=ticket).status_code in (302, 401, 403)
+
+    def progress():
+        return admin.post(_USB + "/status", json=ticket).json
+
+    assert progress()["frame"] == "link"
+    claim = {"key": issued.json["token"], "action": "claim"}
+    assert (
+        guest.post(_CONTINUE, json=claim, headers={"Origin": "https://elsewhere.test"}).status_code
+        == 403
+    )
+    assert guest.post(_CONTINUE, json={**claim, "action": "pair", **_BOARD}).status_code == 410
+    result = guest.post(_CONTINUE, json=claim)
+    assert result.cache_control.no_store
+    assert set(result.json) == {"grant", "server"} and result.json["server"] == _LAN
+    assert progress()["frame"] == "claimed"
+    assert guest.post(_CONTINUE, json=claim).status_code == 410
+    pair = {"action": "pair", "key": result.json["grant"], "welcome": True, **_BOARD}
+    assert guest.post(_CONTINUE, json={**pair, "kind": "missing"}).status_code == 422
+    paired = guest.post(_CONTINUE, json=pair)
+    assert set(paired.json) == {"name", "code"}
+    assert guest.post(_CONTINUE, json=pair).status_code == 410
+    assert progress()["mac"] == "021122bbccee"
+    assert _usb_register(guest, paired.json["code"], kind="esp32_client").status_code == 403
+    assert _usb_register(guest, paired.json["code"]).status_code == 201
+    assert progress()["registered"] and progress()["frame"] == "off"
+
+
+def test_usb_link_ingress_and_cancellation(app):
+    client = app.test_client()
+    _sign_in(client)
+    app.config["BASE_URL_FN"] = lambda: _LAN
+    for claimed in (True, False):
+        link = client.post(
+            _USB + "/link",
+            json={"server": "http://board.local"},
+            environ_overrides={"SCRIPT_NAME": "/api/hassio_ingress/private"},
+        ).json
+        assert link["path"] == _LAN + _CONTINUE
+        key = link["token"]
+        if claimed:
+            key = client.post(_CONTINUE, json={"key": key, "action": "claim"}).json["grant"]
+        assert (
+            client.post(
+                _USB + "/status", json={"ticket": link["ticket"], "cancel": True}
+            ).status_code
+            == 410
+        )
+        assert (
+            client.post(
+                _CONTINUE, json={"key": key, "action": "pair" if claimed else "claim", **_BOARD}
+            ).status_code
+            == 410
+        )

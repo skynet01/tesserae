@@ -54,7 +54,7 @@ import time
 import unicodedata
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 from flask import Blueprint, Flask, current_app, jsonify, request
 from werkzeug.wrappers import Response
@@ -349,6 +349,26 @@ def _canonical_id(device_id: Any) -> str:
     every lookup has to normalise the same way or a device that keeps a
     mixed-case id 404s on every request (issue #128)."""
     return str(device_id or "").strip().lower()
+
+
+def _device_base_url() -> str:
+    """The origin for an address handed back to the device that is asking.
+
+    ``request.url_root`` carries the Public URL setting when one is set,
+    which is right for a device that reaches the server through that
+    address. A device that polls the server directly (its LAN address,
+    while the Public URL names a reverse proxy) must be sent back to the
+    address it polled: the proxy may ask for a sign-in the device cannot
+    give, and it then downloads a web page in place of its frame. So the
+    Public URL is used only when the request arrived on the same host.
+    """
+    public = request.url_root.rstrip("/")
+    polled = str(request.environ.get("tesserae.request_origin") or "").rstrip("/")
+    if not polled:
+        return public
+    if urlsplit(polled).hostname == urlsplit(public).hostname:
+        return public
+    return f"{polled}{request.script_root}".rstrip("/")
 
 
 def _error(status: int, message: str, **extra: Any) -> Response:
@@ -852,13 +872,28 @@ def _bound_album(device_id: str) -> Any:
 def _collection_frames(album: Any) -> list[tuple[str, str]]:
     """The album's ordered ``(frame_id, filename)`` frames, resolved against the
     live gallery folder. Empty when the gallery plugin or folder is missing."""
+    return _collection_frames_and_stamps(album)[0]
+
+
+def _collection_frames_and_stamps(
+    album: Any,
+) -> tuple[list[tuple[str, str]], dict[str, str] | None]:
+    """The album's ordered frames with each file's ``size:mtime_ns`` stamp,
+    both from ONE scan of the folder. The stamps go into the collection
+    version, so a file replaced under the same name moves it (#684), and tell
+    the warmer which renders are stale. ``None`` stamps when the gallery has no
+    ``list_folder_stamps`` (an older or stand-in gallery): the version is then
+    the one it always was."""
     gallery = _gallery_module()
     if gallery is None:
-        return []
+        return [], None
     from app.collection_sync import ordered_frames
 
-    files = gallery.list_folder_files(album.source_folder)
-    return ordered_frames(album, files)
+    lister = getattr(gallery, "list_folder_stamps", None)
+    if lister is None:
+        return ordered_frames(album, gallery.list_folder_files(album.source_folder)), None
+    stamps: dict[str, str] = lister(album.source_folder)
+    return ordered_frames(album, list(stamps)), stamps
 
 
 def _collection_image_loader(album: Any, *, detached: bool = False) -> Any:
@@ -956,10 +991,12 @@ def _collection_status_envelope(device: Device, body: dict[str, Any]) -> dict[st
     album = _bound_album(device.id)
     if album is None:
         return None
+    frames, stamps = _collection_frames_and_stamps(album)
     version = collection_sync.current_version(
         album,
-        _collection_frames(album),
+        frames,
         resync_token=_collection_resync_token(device.id),
+        stamps=stamps,
     )
     return {"id": f"album:{album.id}", "kind": "album", "version": version}
 
@@ -1090,10 +1127,28 @@ def _status_config(device: Device) -> dict[str, Any]:
         # The interval set on the device is how often it asks for a dashboard.
         # Drawing a scene, it wakes as often as the scene needs and no more.
         config["sleep_interval_s"] = native_routes.wake_every_s(native_routes.load_scene(device))
-    if config.get("touch_enabled") is True:
+        # A screen drawing a scene takes its sleep from this field alone, not
+        # from next_poll_s, so the stretch to the end of a quiet window it was
+        # asked to sleep through has to be made here as well.
+        try:
+            through = device_poll.quiet_sleep_through_s(
+                device, config["sleep_interval_s"], touch=True
+            )
+        except Exception:
+            current_app.logger.exception(
+                "rest /status: quiet-hours sleep-through failed for device=%s", device.id
+            )
+            through = None
+        if through is not None and through > config["sleep_interval_s"]:
+            config["sleep_interval_s"] = through
+    # A screen drawing a scene wakes to a tap whatever touch_enabled says, so
+    # it is asked as well, and told with a key of its own.
+    if config.get("touch_enabled") is True or native:
         try:
             if device_poll.quiet_touch_off(device):
-                config["touch_enabled"] = False
+                if config.get("touch_enabled") is True:
+                    config["touch_enabled"] = False
+                config["touch_quiet"] = True
         except Exception:
             current_app.logger.exception(
                 "rest /status: quiet-hours touch check failed for device=%s", device.id
@@ -1221,6 +1276,9 @@ def get_frame(device_id: str) -> Response:
     if err is not None or device is None:
         return err  # type: ignore[return-value]
 
+    from app.usb_setup import welcome_on_first_frame
+
+    welcome_on_first_frame(device)
     # Deck cache: ingest the displayed-page report BEFORE any touch or
     # button dispatch on this same wake, so a stroke against a locally-
     # painted deck frame is validated against what's actually on glass.
@@ -1295,7 +1353,7 @@ def get_frame(device_id: str) -> Response:
         latest_ext = (push_mgr.latest_render_for(device.id) or {}).get("ext") if push_mgr else None
         if latest_ext:
             held_path = f"/renders/{_normalize_digest(if_none_match)}.{latest_ext}"
-            held_url = f"{request.url_root.rstrip('/')}{held_path}"
+            held_url = f"{_device_base_url()}{held_path}"
             held_sig = sign_render_query(current_app.secret_key, held_path)
             resp.headers["Content-Location"] = f"{held_url}?{held_sig}" if held_sig else held_url
         return resp
@@ -1331,7 +1389,7 @@ def get_frame(device_id: str) -> Response:
     # (issue #151). The signature is bound to this exact path + a timestamp;
     # on a LAN install it's harmless (the private-client check passes first).
     render_path = f"/renders/{latest['filename']}"
-    image_url = f"{request.url_root.rstrip('/')}{render_path}"
+    image_url = f"{_device_base_url()}{render_path}"
     sig_query = sign_render_query(current_app.secret_key, render_path)
     if sig_query:
         image_url = f"{image_url}?{sig_query}"
@@ -1392,7 +1450,7 @@ def get_frame(device_id: str) -> Response:
             settings = _settings().get_for_runtime(
                 "renderers", renderer.id, renderer.manifest.get("settings", [])
             )
-            base_url = request.url_root.rstrip("/")
+            base_url = _device_base_url()
             extra = renderer.payload(latest["digest"], base_url, settings=settings)
             # REST-shape keys win (the renderer.payload() ``url`` matches
             # ``image_url`` anyway since base_url is the same).
@@ -1701,7 +1759,7 @@ def get_frames_index(device_id: str) -> Response:
         return err  # type: ignore[return-value]
 
     token = _request_token(allow_query=True)
-    base = request.url_root.rstrip("/")
+    base = _device_base_url()
     # ``button=refresh`` so picking this item re-renders rather than handing
     # back whatever was last stored. Without it the picker is a link to a
     # frame that may be hours old, which reads as the download being broken.
@@ -2111,6 +2169,11 @@ def post_status(device_id: str) -> Response:
                 patches = _frame_patches_doc(device.id, latest_digest)
                 if patches is not None:
                     response["overlay_patches"] = patches
+    if device.kind_of == "seeed_reterminal_sticky":
+        from app.ha_alerts import take_alert
+
+        if take_alert(current_app, device.id):
+            response["buzzer_alert"] = True
     return jsonify(response)
 
 
@@ -2230,7 +2293,7 @@ def get_collection_manifest(device_id: str) -> Response:
     from app.collection_sync import build_manifest, paged_manifest
 
     began = time.monotonic()
-    frames = _collection_frames(album)
+    frames, stamps = _collection_frames_and_stamps(album)
     resync_token = _collection_resync_token(device.id)
 
     # Render what is missing off this thread and wait a bounded time for it.
@@ -2248,6 +2311,7 @@ def get_collection_manifest(device_id: str) -> Response:
         frames=frames,
         image_loader=_collection_image_loader(album, detached=True),
         budget_s=float(budget),
+        stamps=stamps,
     )
     if pending is not None:
         # Not ready, and the version rule forbids answering with what is: the
@@ -2294,6 +2358,7 @@ def get_collection_manifest(device_id: str) -> Response:
         capacity_bytes=capacity,
         max_frames=max_frames,
         resync_token=resync_token,
+        stamps=stamps,
     )
     manifest = paged_manifest(manifest, request.args.get("cursor"))
     # The album path was previously silent on success, so a device that
@@ -2821,10 +2886,15 @@ def _touch_value_key_slots(app_obj: Any, page_id: str) -> list[dict[str, Any]]:
     page = store.get(page_id) if store is not None else None
     if page is None or page.layout_kind != "canvas" or page.canvas is None:
         return []
+    from app.overlay_sync import slider_key
+
     slots: list[dict[str, Any]] = []
     seen: set[str] = set()
     for el in page.canvas.els:
         vk = getattr(el, "value_key", "")
+        if el.kind == "slider" and vk:
+            # The key the frame spec gave the firmware for this slider (#781).
+            vk = slider_key(vk, el.value_min, el.value_max)
         if el.kind in ("button", "switch", "slider", "stepper") and vk and vk not in seen:
             seen.add(vk)
             slots.append({"key": vk})
@@ -3750,10 +3820,18 @@ def _register() -> Response:
     # Now consume the code. Doing this before instance creation means
     # a transient failure further down doesn't strand the user with a
     # used code AND no device; we re-issue on failure.
-    pairing = _pairings().consume(code)
+    from app.usb_setup import board_mac
+
+    pairing = _pairings().consume(code, board=(kind_id, board_mac(body.get("mac"))))
     if pairing is None:
         pairing_guard.record_wrong_code()
         return _error(403, "invalid or expired pairing code")
+
+    if pairing.usb and _claim_device_by_mac(pairing.usb.mac):
+        pairing.usb.frame = "conflict"
+        return _error(
+            409, "This display is already registered. Use its display settings to reconnect."
+        )
 
     # Build panel overrides from the body if the firmware reported
     # dims (used for kinds whose default panel doesn't match the
@@ -3792,6 +3870,9 @@ def _register() -> Response:
     # for the firmware retry case). Return the existing token so the
     # device can keep working.
     existing = devices_registry.get(device_id)
+    if pairing.usb and existing is not None:
+        pairing.usb.frame = "conflict"
+        return _error(409, "This display ID is already registered.")
     if existing is not None and existing.kind_of is not None:
         token = existing.manifest.get("access_token")
         if not isinstance(token, str) or not token:
@@ -3890,8 +3971,14 @@ def _register() -> Response:
         # fresh code. Note: this slightly weakens the single-use
         # guarantee on a failed-then-retried registration, but a
         # failed create_instance is rare and the better UX wins.
-        _pairings()._codes[pairing.code] = pairing
+        if pairing.usb:
+            pairing.usb.frame = "failed"
+        else:
+            _pairings()._codes[pairing.code] = pairing
         return _error(400, result.error or "create_instance failed")
+
+    if pairing.usb:
+        pairing.usb.device_id = result.device.id
 
     _maybe_record_gamuts(result.device.id, body)
     result_device = devices_registry.get(result.device.id) or result.device

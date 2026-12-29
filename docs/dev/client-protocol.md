@@ -656,14 +656,32 @@ A device that sleeps gets it on its next timer wake.
 
 The status `config` block includes settings declared by the hardware kind:
 
+- `config.status_led_enabled` defaults to true on reTerminal E1001–E1004 and
+  PaperMono. Persist explicit boolean values for the next boot. A missing
+  field preserves the device setting. Power and charge indicators are independent.
+- On an opted-in Sticky (`config.ha_alert_enabled` is true), a top-level
+  `buzzer_alert: true` in the status response requests one double beep at
+  `config.beep_volume`. Never store or replay the command. Older clients
+  ignore it. The server coalesces pending requests, drops them after 30
+  seconds or on restart, and ignores repeats for five seconds after delivery.
+- `skip_sd_card` on reTerminal Sticky skips the slot probe from the next
+  wake. The default is false. Keep it false for offline content.
 - `touch_enabled`: boolean.
 - `touch_linger_s`: 0-60.
-- `touch_wake`: either `"tap"` (scan through deep sleep; any touch
-  wakes the device) or `"gesture"` (double tap or swipe wakes it,
-  using about a sixth of the current).
+- `touch_wake`: `"tap"` keeps scanning for a single tap. `"gesture"` waits for
+  a double tap or swipe. On a compatible reTerminal Sticky, `"button"`
+  powers down the digitiser in sleep. Timer and button wakes remain
+  available. Enable touch input and set a nonzero button wake window
+  to interact after a key press. Older firmware ignores unknown modes.
 
 A client that does not know `touch_wake` ignores it; a server that
 does not send it leaves the client's mode alone.
+
+- `touch_quiet`: `true`, sent only inside a quiet window that asks for
+  touch to be off. `touch_enabled` is `false` on the same reply when the
+  setting is on. A client that arms its touch wake whatever
+  `touch_enabled` says (a screen drawing a native scene) leaves it
+  unarmed for this sleep. The key is absent at any other time.
 
 Continuously powered clients that poll `/frame` on a timer can send
 the stroke out-of-band instead via `POST /api/v1/device/<id>/tap`
@@ -1366,6 +1384,19 @@ against the entity's full state object. A slot may also declare
 strings the numeric glyph charset can draw; unmapped values use the
 raw string. Code-element sandboxes also export slots with touch regions,
 so full-bleed code dashboards get the same live values as widgets.
+
+A slider primitive bound to a bare light, fan, cover or media player
+(`ha:light.desk`) is given the key `ha:light.desk:level:<min>:<max>` in
+the frame spec, and `values` carries that key. Its value is the entity's
+level scaled into the slider's own range: a light's `brightness` (0 to
+255), a fan's `percentage`, a cover's `current_position` or a media
+player's `volume_level` (0 to 1). It is the range's minimum while the
+entity is off or has no such attribute, and absent while the entity is
+`unknown` / `unavailable`. On a 0 to 100 slider a brightness of 128
+arrives as `"50.2"`. A client treats the key as an opaque string, as it
+does every other; a slider with an explicit attribute path keeps the key
+it was given and the raw attribute value. A key that would pass 63
+characters is left bare.
 
 ### Patch documents (schema 2)
 

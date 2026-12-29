@@ -6,16 +6,178 @@ All notable changes to Tesserae are recorded here. Format loosely follows
 
 ## [Unreleased]
 
+## [0.584.0], 2026-12-29
+
+### Tess
+
+- **Use a local model** for chat and Canvas drafts. In Tess settings, choose **Chat provider → Local model** and connect Ollama, LM Studio, llama.cpp or a compatible server. Choose a model with tool calling for MCP actions or a vision model for reference images.
+- Tess now explains Anthropic API errors, timeouts and incomplete replies when loading models, drafting dashboards or using MCP tools.
+
+### Displays and MCP
+
+- **Palette swatches and solid fills** now bypass tone adjustments and dithering. This keeps the yellow and red test bars solid on the reTerminal E1004 with the default Paperlesspaper profile. Photos and dashboards keep their usual calibration.
+- **PicPak Chroma 16** users can design with all 16 shades in MCP. In Photo mode, `list_devices` reports the colours of the selected profile (A, B or C). Standard mode still reports four inks. Existing MCP bridges pick up the new palette from the server.
+
+## [0.583.0], 2026-12-29
+
+Thank you for building dashboards, reporting bugs and helping new users get their displays up and running. Happy New Year!
+
+### Dashboards
+
+- **Design with Tess** in Canvas. Describe a dashboard or open an editable copy of Fuji light, Snow report, Citrus grove or Solar house. Each example includes an illustration and two sets of sample readings. You can try them without an API key.
+- **Watch Tess work** in the editor. Resize the chat or pop it out beside Canvas on desktop. On phones, Tess moves into the header during chat. Floating chat and the animated cat face are optional.
+- Connect OpenAI, Anthropic or a Home Assistant AI Task. With OpenAI or Anthropic you can attach reference images, answer design questions and choose a model. Replies support Markdown, diagrams and code blocks.
+- Connect MCP tools to work with custom HTML, live Code elements and native LVGL control panels. Review actions individually or choose **Auto-approve all** for the current chat. This also permits deletes, sends and paid actions. Choose **Stop after this step** to end a run.
+- Canvas replaces the standalone Sketch dialog. Existing grid dashboards remain editable.
+
+### Displays and widgets
+
+- **USB setup** installs firmware, configures Wi-Fi and pairs supported ESP32 displays. Start in Safari or Firefox and use a one-time link to finish in desktop Chrome or Edge. Boards running Tesserae firmware 1.43 or later can skip installation.
+- **Fuji Light** pairs Mount Fuji prints with the current week. The optional welcome dashboard switches between dawn and dusk at 06:00 and 18:00 in the server’s time zone.
+- **Bento** is the default style for new dashboards. Existing dashboards keep their style. You can switch a dashboard or an individual cell to Bento in the style picker.
+- Home Assistant and news widgets have stronger contrast and more room for labels. **Energy** can lead with solar production. **Media** keeps cover art and playback progress and drops the decorative waveform.
+
+### Security
+
+- Public-only browser requests check destinations when connecting. Thank you to [@0xGenesi](https://github.com/0xGenesi) for reporting this.
+- Visionect displays now validate panel dimensions before applying them. Thank you to Antoine Gaubil (Konvu), [@antoinegaubil](https://github.com/antoinegaubil), for reporting this.
+
+### Community
+
+- What’s New includes an animated Tess preview and an optional [community survey](https://tesserae.ink/survey/). The invitation is selected locally and sends no installation details.
+- Bernhard Bablok’s **Mastering Scheduling** guide explains how lineups, sleep intervals and quiet hours work together (#845).
+
+## [0.582.0], 2026-12-28
+
+### Dashboards and schedules
+
+- **Copy a widget** into an empty cell with **Copy from this dashboard**. The copy keeps the destination size and has its own settings (#816).
+- **Lineups** can overlap when their priorities differ. The higher number wins when sends coincide. Home Assistant’s **Lineup override** can select a single lineup for one display. Choose **(automatic)** to resume its regular schedule.
+- **Control panels** have their own library with interactive previews and schedules. Expand the dashboard and display lists in the sidebar to jump straight to an item.
+- Set **Label px** on a button to keep the text size steady when resizing it. Set it to zero to restore automatic sizing (#791).
+- Widgets can offer editable key and value pairs. Calendar Schedule 0.15.0 uses these to map colours to symbols (#223).
+- A new community guide index collects how-to articles (#602).
+
+### Displays
+
+- The Samsung EM32DX has an optional **Vivid photo** preset in **Calibration → Tone & dither**. It increases saturation and contrast across the display. Choose **Neutral** to reset them (#822).
+- With firmware **1.77.0**, the reTerminal Sticky can wake only on a button press, skip the empty SD slot check and play a short Home Assistant alert. You can also turn off the status LED on reTerminal E1001–E1004 and PaperMono.
+
+### PicPak
+
+- Compatible PicPak displays can now use experimental **Chroma 16 · Photo (~30 s)** in Calibration. Choose Profile A (default), B or C and adjust exposure, contrast and saturation per device. Save settings without refreshing the screen, or use **Send to panel** to try palette swatches or the last sent image. Firmware 0.9.21 also syncs Native, 5 s, 10 s and Chroma 16 with the setup portal.
+
 ### Added
 
 - Query previews can show a widget's loaded batch, frame selection, reload progress and cooldown.
-- A bar on a control panel can have a thumb: `"thumb": {"w": 12, "h": 12, ...}` with a box's look, lying or standing as a fader. The fill ends under the thumb and a finger takes it by its middle. The editor's preview draws it (renderer at tesserae-native 120a684); a screen draws it once its firmware carries that renderer, and an older one draws the bar without the thumb.
+- Code elements and widgets can use `data-touch-feedback="none"` on individual tap or swipe targets to skip the temporary colour inversion on protocol v2 displays. The action still runs.
+- In **GTFS Stop Finder**, save feeds and stops with nicknames, directions, routes and walking times. GTFS widgets can share all or selected stops on a feed. Search matches words in any order and shows the agency's stop description. Existing widgets keep their settings ([discussion #806](https://github.com/dmellok/tesserae/discussions/806)).
+- Each **GTFS / GTFS-RT** arrival now has an ISO 8601 `at` timestamp with a UTC offset. Bind `"until": "$.at"` to count down to a live prediction or its scheduled time, including after midnight and across daylight saving changes (#804). Sleeping displays redraw on their next wake or tap.
+- The **Seeed XIAO 7.09" ePaper DIY Kit** has its own experimental device profile, `seeed_ee02_709`, for 1200×1600 Spectra 6 frames and firmware updates.
+- **Avalue EPD-42S / EPD-42T** now has a dedicated profile in Settings → Devices. Android REST clients can pair as `avalue_epd_42s` to receive 2880×2160 PNGs with 16 grey levels.
+- **Picture, Gallery** gains **Split view** under Orientation (#755). When the first photo is a portrait in a wide cell, a second portrait from the same folder sits beside it. In a tall cell, two landscapes stack. The first photo stays single when it suits the cell, is square, is pinned, or has no partner. Under More options, set **Gap between pair** to 0 to remove the divider or choose its colour. Sequential order advances by one photo per render.
 
 ### Fixed
 
+- Explicit **Send** and **History → Resend** requests can repeat the same picture on Fraimic and Samsung Frame. Automatic sends still skip duplicates and TV in-use checks still apply (#809).
+- Creating a lineup now saves its priority. The schedule editor also accepts overlaps at different priorities.
+- A touch slider with a structured Home Assistant action now sends the reported number, including zero, in place of `{value}` in service data (#778).
+
+## [0.581.0], 2026-12-27
+
+### Studio control panels
+
+Build a control panel from Home Assistant, try it in the browser and fit it to your touch screen.
+Enable **Native screens** in **Settings → System → Features**, then choose **Dashboards → New dashboard → Control panel**.
+
+- **Start with a room.** Select an area or device in Home Assistant and drag **Create page** onto the screen. Preview the layout before dropping it. **Build home** adds pages by area in one undoable step. Area and device grouping require Home Assistant template access.
+- **Place and bind controls.** Drag an entity onto an empty cell to create a tile, or onto a bound tile to review a replacement. Wide controls snap inside the grid. With auto-arrange on, the preview shows which neighbours will move.
+- **Edit several tiles together.** Shift-click to select, move with the arrow keys and copy or paste across pages. Copies keep independent bindings and long-press controls.
+- **Try another display.** Preview 11 supported screen profiles in portrait or landscape. **Fit to screen** rearranges the current page and puts overflow on additional pages. Changing the preview alone leaves the layout intact.
+- **Hold for details.** In **Try panel**, press and hold a tile to open its controls in a centred window. A switch can show readings from the same device, such as a smart plug’s power draw.
+
+This release updates the editor and browser preview. Physical displays use their installed renderer. Older firmware can open controls as a separate page.
+
+### Fixed
+
+- The editor flags missing or unavailable entities and suggests a replacement when it finds a clear match. You confirm the change.
+- Lock and alarm tiles start as status displays. An unavailable lock no longer appears unlocked.
+- Failed saves keep the draft open. A newer save in another editor is detected before overwriting it.
+
+## [0.580.0], 2026-12-26
+
+### Added
+
+- The What's new dialog shows this release: the TRMNL button going on to the next dashboard, History charts spaced by time, quiet hours covering the next wake, a lineup drawing each dashboard at its turn, and the firmware mark on the status bar being about its own display.
+- Paired Companion apps can switch a reTerminal E1003 or Sticky between
+  ordinary frames and its saved native panel. The display applies the change
+  on its next check-in and keeps the panel for later.
+
+### Fixed
+
+- The firmware mark on the status bar is about the display the bar is sent to. It showed on a display with the newest firmware whenever any other registered display reported an older one, another panel or an entry left behind by flashing with erase. The editor preview still counts every display.
+- The Home Assistant, History chart spaces its points by the time they were taken (#798). Home Assistant records a sensor only when it changes, and the points were spread evenly, so a long stretch with no change, such as a night of no solar production, was squeezed down to nothing. That stretch is now drawn flat and at its real width, up to the present.
+- **Sleep through quiet hours** also covers a wake that would fall inside quiet hours when the display checks in before they start. Only a display already inside them was told to sleep to the end, so one that sleeps a day at a time, with Sunday quiet all day, checked in on Saturday morning and was told to come back on Sunday, when it found no Wi-Fi. It now comes back on Monday. A touch panel with **Touch off during quiet hours** on still wakes once inside them, as that is when it is told to turn touch off (#797).
+- The button on a TRMNL display (firmware pointed at this server) goes on to the next dashboard in its lineup. The press woke the display, but the server did not read the wake reason it sends (`Update-Source`), so the same dashboard came back and the button looked broken. A dashboard that takes more than 10 seconds to draw is collected on a second check-in 5 seconds later, because the firmware stops waiting after 15. (#801)
+- A display that checks in on the server's own address gets its picture from that address when a **Public URL** is set. The picture's address was built from the Public URL for every display, so one pointed straight at the server (`http://192.168.1.50:8765`, say) was still sent through the reverse proxy for the picture. Where the proxy asks for a sign-in, the display downloaded the sign-in page, refused to paint it and stayed on the Tesserae logo while showing as online. A display that checks in through the Public URL is sent there as before.
+- A lineup with **Ready for button presses** off draws each dashboard again when its turn comes. It kept one picture of each dashboard, drawn the first time a display asked for the lineup's frames or the lineup was sent, and showed that same picture at every turn from then on, so a dashboard taking turns every 6 hours could still be showing a picture drawn days before. A lineup with Ready for button presses set to a time was not affected.
+- A battery display that wakes on the clock no longer wakes twice for every lineup change. With Wake on the clock on and a lineup that changes at the same moments (a 30 minute sleep and 30 minutes a dashboard, say), the display checked in just before the new dashboard could be sent, collected the old one, and was called back about a minute later for the new one, so the battery chart showed two wakes each time. A lineup that sends just before a wake now sends the dashboard whose turn starts as the display paints, when the wake falls within two minutes before the change. The display wakes once and shows the new dashboard on the clock.
+- A TRMNL bound to a dashboard shows how often it wakes. The Dashboards page said its **Display sleep interval** "stays on", although a TRMNL sleeps between polls, because only a `sleep_interval_s` setting counted as a wake interval and a TRMNL sets its cadence with **Refresh rate** (`refresh_rate_s`). It now reads "every 5 min" for a refresh rate of 300 s, and the warning that a dashboard is sent or redrawn more often than the display wakes (#629) covers a TRMNL too (#793).
+
+## [0.579.0], 2026-12-19
+
+### Added
+
+- The What's new dialog shows this release: four greys kept on a reTerminal Sticky's control panel (with firmware 1.74.0), a token for each computer on the Agent page, a slider that follows its light, the colour wheel and the bar that counts as it is dragged, the Home Assistant Dashboard widget's Language, and Contrast and Saturation for OpenDisplay tags.
+- A button named `power` advances the rotation by default, as `right` does. The Xteink X4 firmware after 1.73.1 reports all seven of its buttons, and its Power key, which used to be sent as `right`, is now sent as `power`; with this default a short press on Power goes on to the next step as before, with no button map to write. A server older than this one does nothing on that press until `"power": "rotate_next"` is added to the device's button map. A map that already names `power` is unchanged.
+- Native control panels gain four things from the renderer, all opt-in, in the preview now and on a display with the firmware release after 1.73.1. A **colour wheel** (`"kind": "wheel"` on a `hue`) picks hue and saturation on a round disc. A bar with `"preview": true` moves the number written beside it as the finger drags, and still sends once on release; with `"power_key"` it rests at its minimum while a separate switch is off and keeps its level for when the switch comes back. A spinning icon can turn faster as a level rises (`"speed_key"` and `"period_at_100"` in its `motion`). A playback bar with `"times": true` writes the elapsed and total time under it. The scene guide an agent reads describes each.
+- **Elecrow CrowPanel 7.0 (Basic)**, the ESP32 Display 7.0 inch HMI (a 7 inch 800x480 lit touch panel with 4 MB of flash), can be selected for native control panels. It is experimental: its firmware build, `elecrow-crowpanel-70`, was written from Elecrow's schematics and examples for board version 3.0 without a unit to try it on. It is offered in the browser flasher, marked experimental, from the firmware release after 1.73.1. The board holds one copy of the firmware, so it takes no firmware updates over the air: a new version is flashed by cable. It is not the CrowPanel Advance 7.0, which keeps its own profile and build (#746).
+- A slider on a canvas whose **Entity** is a light (`ha:light.desk`) shows the light's brightness and follows it when the light is changed somewhere else. It read the light's state, which is `on` or `off` and not a number, so it always sat at 0. The brightness is scaled to the slider's Min and Max, so 0 to 100 is per cent, and the slider sits at Min while the light is off. A fan, a cover and a media player work the same way, reading the percentage, the position and the volume. A slider that names an attribute (`ha:light.desk:attributes.brightness`) reads it as before, unscaled. The editor says this under the Entity field, and **Make this a slider** on a slider bound to a light with a 0 to 100 range fills in the action that sets the brightness (#781).
+- An OpenDisplay tag sent through Home Assistant, with Colour conversion set to Tesserae, now gets the steps a display on any other connection gets before its picture is reduced to the tag's inks. The tag's page has **Contrast** and **Saturation** under Tone; the exposure, S-curve, smoothing, line-art and own-colour settings of the palette profile on its Calibrate page are applied; and a dashboard cell set to Flat is drawn in its nearest ink with no dither. Each does nothing at its default, so a tag you have not touched is sent the same picture as before, and after a change the picture is sent again at the tag's next update. The tag's **Dither** setting stays where it is. A profile's measured colours and dither variants are not used for a tag, and a tag whose colour Home Assistant converts is unchanged (#782).
+- The Agent page keeps a token for each computer. There was one token, so a second computer shared it, and making a new one for either broke the other. Under **Access** there is now a list: each token has a name ("Laptop", "Work Mac"), when it was made and when it was last used, with **Show**, **Rename** and **Revoke** of its own, and **Add a token** makes another without touching the rest. Revoking one leaves the others working. The connect steps, on the Agent page and at the end of setup, offer **Show token** and **Add a token for this computer**. The token you already have keeps working with nothing to do and is listed as **First token**. Backups carry the list.
+- The Agent page can show the token again. A token was shown once, when it was made, so setting up an agent on a second computer meant making a new token and giving it to the first computer too. **Show token** in the connect steps, and **Show** under Access, write the token that exists into the text to copy, for that one page load. It is still hidden on every other visit. Making a new token still replaces the old one.
+- Companion can preview the first page of an active native panel with current
+  data. The preview is separate from delivered frames and does not track
+  touches or the page selected on the display.
+- The Home Assistant, Dashboard widget has a **Language** option, under Advanced, for the language Home Assistant's own text is captured in. A capture came out in the language saved in the profile of the user the token belongs to, or in English when none was saved, whatever language the people reading the panel use. Pick one of Home Assistant's languages and the states, dates and built-in card text are captured in it, with number and date formats to match. Only the capture uses it: your own browsers and that user's profile keep theirs. Left as it is, nothing changes (#779).
+
+### Fixed
+
+- A native panel whose scene is loaded again and again, as it is on every save from the editor, could be left with text pointing at an icon fallback font that had already been freed. The renderer now clears that link when a font is reused, in the preview now and on a display with the firmware release after 1.73.1.
+
+## [0.574.1], 2026-12-15
+
+### Fixed
+
+- An update that moves Playwright no longer leaves the server unable to render. Each Playwright version looks for its own Chromium build, and an update from **Settings → System**, or one done by hand with `git pull` and `pip install`, reinstalled the packages without fetching it; every push then failed with `BrowserType.launch: Executable doesn't exist at ...` until `playwright install chromium` was run by hand (seen on the move to Playwright 1.65 in 0.560.0). The updater now downloads the browser straight after the packages. A server that still finds no browser downloads it in the background the first time a render needs it, and the failed push says so and to try again in a few minutes; if the download fails, the message gives the command to run. Docker and the Proxmox `update` script already carried the right browser and are unchanged (#773).
+
+## [0.574.0], 2026-12-14
+
+### Added
+
+- **Guition ESP32-S3-4848S040** (a 4 inch 480x480 lit touch panel sold as a wall switch) and **Elecrow CrowPanel Advance 7.0** (a 7 inch 800x480 lit touch panel) can be selected for native control panels. Both are experimental: their firmware builds, `guition-esp32s3-4848s040` and `elecrow-crowpanel-advance-70`, were written from published pins without a unit to try them on. They are offered in the browser flasher, marked experimental, from the firmware release after 1.72.0.
+- Owners of the original Guition JC8012P4A1 LCD with an ESP32-P4 revision 1.3 can select **Guition JC8012P4A1 V1** for native control panels. The editor previews the 1280×800 landscape screen in colour. Check the LCD revision first. The firmware is experimental and built from source (`guition-jc8012p4a1-v1` in tesserae-device-firmware); it is not in a release or the browser flasher.
+- A display's Power section has a **No battery (powered)** switch, for a board wired to power with no cell fitted. Such a board reads a floating pin and reported odd percentages (seen on a Seeed EE02). With the switch on, Tesserae drops the battery the display reports, keeps no battery history for it (what was kept is cleared), hides its battery figures and chart, leaves it off the battery page, sends Home Assistant no battery reading for it, and never marks it low. A battery sensor Home Assistant already has for the display stays there, with no new values. It is kept in a device export (#704).
+- The CircuitPython renderers (`circuitpython_png`, `circuitpython_bmp`) have a **Pre-dither saturation** slider on the device's Calibration tab, and take the palette profile's exposure and S-curve, as the `.bin` renderers do and in their order: exposure, S-curve, saturation, then contrast. A Spectra 6 panel on these renderers, such as the Samsung EM32DX, can now push its colours before the dither, where 1.3 to 1.6 is a typical start. It applies on `rgb24` panels too, before the full-colour file is sent. Saturation defaults to 1.0 and every bundled profile's tone is neutral, so no panel changes until a slider moves; a device on a profile of your own with exposure or S-curve set will take them from its next render. The profile's measured palette is still not applied on this path.
+- An OpenDisplay tag sent through Home Assistant has a **Dither** setting, used when its Colour conversion is Tesserae: Floyd-Steinberg (as before), Atkinson, ordered, or None. The sender reduced every frame with Floyd-Steinberg, which softens small text on a tag with few inks; None gives each pixel its nearest ink. Changing it sends the frame again (#682).
+- The Samsung EM32DX, Samsung's 32 inch Spectra 6 e-paper sign, is in the hardware catalog as `samsung_em32dx`. It runs the community [tesserae.em32dx](https://github.com/partridgeworks/tesserae.em32dx) client: a signed Tizen app that pulls frames over the REST device API, sets the panel's own wake-up alarm and sleeps with Wi-Fi off between wakes. It is confirmed on firmware S-RSEDWWC-1061.0, at about 1 % of the battery per wake. A new hardware page covers it, and it is listed with the clients and on the compatibility page.
+- The Home Assistant to-do widget can choose items by due date. **Due** shows items due at any time (as before), today, or over the next few days; switches under Advanced leave out overdue items or items with no due date, order the list by due date (undated last), and hide the due date on each row. The choice is made before **How many** is applied, in the server's time zone, and the header counts what is shown. Nothing is changed in Home Assistant: an item left out is only not shown. A cell saved before this shows what it showed (#758).
+- A bar on a control panel can have a thumb: `"thumb": {"w": 12, "h": 12, ...}` with a box's look, lying or standing as a fader. The fill ends under the thumb and a finger takes it by its middle. The editor's preview draws it (renderer at tesserae-native 120a684); a screen draws it once its firmware carries that renderer, and an older one draws the bar without the thumb.
+- Picture Gallery reads HEIC and HEIF photos in its folders, so a linked folder of iPhone photos shows all of them. No browser draws those formats, so the widget, the Gallery's own pages and the Companion app are each given a JPEG copy, made on first use and kept in the Gallery's cache; the file on disk is left as it is. A HEIC uploaded through the app is still stored as JPEG (#754).
+- Hardware kind `lilygo_t5s3_epd47` for the LILYGO T5 4.7" E-Paper S3, PCB "Screen-4.7-S3 V2.4" (the EPD47 family's S3 board), a 4.7" 960x540 16-level greyscale panel on an ESP32-S3. The same glass and 259200-byte esp32_gray_bin frame as the PaperS3 and the T5 S3 Pro, used landscape, but its panel control and supplies sit behind a 74HCT4094 rather than a TPS65185, so it runs its own firmware: the `lilygo-t5s3-epd47` build in tesserae-device-firmware. Verified by its contributor on one unit: the self-test, a production paint, and a wake from its key. Not auto-selected from a relay self-report, since on the wire it matches the PaperS3.
+
+### Fixed
+
+- A screen drawing a control panel keeps quiet hours. With **Sleep through** on it now sleeps to the end of the window: it was given its scene's own pace, which knew nothing of quiet hours, so it checked in all night. With **Touch off** on, the reply to its check-in carries `touch_quiet`, and firmware that reads it leaves the touch wake unarmed for that sleep; released firmware up to 1.72.0 does not read it and still wakes to a tap. Reported on a reTerminal E1003 (firmware #157).
+- Pre-dither contrast on the CircuitPython renderers keeps colour. It converted the picture to greyscale first, so a colour panel (Spectra 6, ACeP, `rgb24`) with contrast away from 1.0 was dithered from a grey image and came out nearly black and white. Contrast now works on the colour image, as on the `.bin` renderers; mono and greyscale panels keep exactly the output they had.
+- Turning **Keep the renderer browser warm** off now keeps previews, Send, lineups, touch-area reads, MCP renders, control panel previews, and RSS/Reddit feed fetches from starting a warm Chromium process, and turning it off handles string-stored values consistently when stopping the pool. (With the setting off, RSS and Reddit feeds behind bot protection fall back to plain HTTP fetches.)
+- The Home Assistant history widget no longer goes blank when one of its sensors is unavailable, a flat battery for instance. The whole fetch failed with `UnboundLocalError: ... 'current_f'`, so the sensors that were working disappeared with it. The dead one now shows its last reading in the window, or a dash if it has none. `ha_history` 0.8.3.
 - In the dashboard editor, a code block's data source can be set to "API URL (no widget)" again. The picker went straight back to "Choose widget..." and the address box never showed, so a raw API address could only be given by an agent or by hand in the page's file.
+- Picture Gallery keeps a copy of a photo for each cell size, and makes a new one when the photo is replaced. The copy's name lost its size and date, so a photo shown in two cells of different sizes was given the first cell's copy in both (soft in the larger one), and a photo replaced under the same name went on showing the old picture in a widget. Copies made before this are left in the cache folder, unused.
 - After a widget install, update or removal, the message says to click "Restart required" without saying it is in the top bar. In the new design the button is in the sidebar, or in the notices at the top of the page on a phone; only the classic design has it in the top bar. The catalog's introduction and the widget guide say the same.
+- An offline album shows a picture that was replaced under the same file name (#684). A script that writes a new `01.jpg` over the old one changed nothing a display could see: the frame is named after the file, the version a display checks did not move, and the server kept the picture it had already prepared until a restart or a save of the album. Each file's size and modified time now count towards the album's version, and a prepared picture is made again when its file has changed, so the display fetches the new picture, and only that one, at its next check-in. Every display with an album syncs once after this update.
 - In the new design, the sidebar no longer shows a second "new devices" entry with the list of device ids, which ran past the sidebar's edge and showed as stray text when the sidebar was folded. That list is for the phone menu. The "New devices" notice at the sidebar's foot is now a full-width row like "Restart required", with its count at the right.
+- A large calendar feed takes far less memory to read. A subscribed `.ics` feed of 64 KiB or more has its long-finished events and run-out recurring series left out before it is parsed; on a 4.8 MB feed of several years that was 95 % of it, and the parse took a fifth of the time. What is left expands to the same events: anything the filter cannot read is kept, and a series stays with the occurrences moved out of it. It is on for everyone; `TESSERAE_ICS_PREFILTER=0` turns it off. `calendar_core` 0.4.1.
 - The control panel editor's preview carries the renderer the screens' firmware will carry, tesserae-native b47a10b. Its change is for a lit board, where a live camera in a box with rounded corners now goes straight to the glass; the preview draws such a camera as it did.
 - The control panel editor's preview draws with the renderer the screens' firmware will carry, tesserae-native 9772f56. A page is scaled to the glass by its exact share, not by a percent rounded to a whole one, so on an 800 pixel glass such as the reTerminal D1001's it no longer reaches a few pixels past the edge. A picture that takes another's place on a lit glass fades in over the one it replaces, where it faded in over nothing and blinked. A finger read along a graph draws the graph again only where the reading was and where it comes to.
 - The control panel editor's preview draws with the renderer the screens' firmware will carry, tesserae-native d4f5240. A picture shown in two places of two sizes shows whole in each: a cover in a tile and on the page it opens used to show the middle of the larger one in the tile.
@@ -30,6 +192,7 @@ All notable changes to Tesserae are recorded here. Format loosely follows
 ### Added
 
 - `fill_to_opa` on a control panel box with `fill_to` and a `v` or `h` `grad`: the colour's opacity goes from `fill_opa` to `fill_to_opa` along the gradient. One box shades a picture where a stack of faint boxes did, at a fraction of the drawing. The scene guide that AI tools read lists it.
+- Paintings can come from a self-hosted image server (#744). Under Settings › Generative AI, **Self-hosted** is a new choice of image service, with its own address, size, optional key, model name and time per picture: any server on your network that speaks OpenAI's Images API, such as stable-diffusion.cpp's sd-server or LocalAI. Every painting then goes there, whatever model a widget asked for, and nothing is charged to the budget. The server is only ever sent its own key, never the OpenAI one. `TESSERAE_IMAGE_SERVER_URL`, `_SIZE`, `_KEY`, `_MODEL` and `_TIMEOUT` set it from the environment.
 - The GTFS / GTFS-RT widget has a **Show times as** choice: Minutes to go, as before, or Clock time (#701). A countdown is only true for the minute the panel was drawn, so on a panel that refreshes every quarter hour "4 min" stays up long after the train has gone; the clock time stays true. With Clock time, each row shows when the vehicle comes (the realtime time where the feed gives one, with its delay beside it), the small sizes show it large with "arrives" or "departs", and a walk time turns it into the time to leave by. The urgency colours stay with the countdown.
 - Calendar events carry their status and description to the calendar widgets. An event marked `STATUS:CANCELLED` in its feed used to reach a widget looking like any other; it now arrives as cancelled, so a widget can strike it through, and a widget can match its description as well as its title (calendar-schedule#17).
 - **Crisp text (no anti-aliasing)**, a switch in Settings beside Keep the renderer browser warm, off by default (#682). Text is drawn without the grey pixels round each letter, so on a black-and-white or six-colour panel the strokes come out solid instead of frayed by the quantiser. Chromium on Linux takes anti-aliasing from fontconfig and not from the page, so with the switch on the renderer's Chromium starts with a fontconfig of its own: the system's, then anti-aliasing off with full hinting, as in the report. It applies to every dashboard the server draws; the warm browser restarts at the next render after the switch changes. Linux and Docker only.

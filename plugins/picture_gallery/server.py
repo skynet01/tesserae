@@ -25,12 +25,14 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import math
 import os
 import random
 import re
 import shutil
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from flask import (
     Blueprint,
@@ -51,7 +53,12 @@ from werkzeug.wrappers import Response
 
 from app.image_upload import exif_size
 
-ALLOWED_SUFFIXES = frozenset({".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp"})
+# HEIC and HEIF (an iPhone's own format) are read from a folder like any other
+# photo (#754), but no browser draws them, the renderer's included: every copy
+# that leaves this plugin for one is a JPEG made from the file, which stays as
+# it is on disk.
+HEIF_SUFFIXES = frozenset({".heic", ".heif"})
+ALLOWED_SUFFIXES = frozenset({".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp"}) | HEIF_SUFFIXES
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024
 _FOLDER_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 ROOT_FOLDER_VALUE = "_root"
@@ -67,6 +74,7 @@ SIZED_MAX_EDGE = 8192
 RENDITION_DIR = ".render_cache"
 ORIENT_CACHE_FILE = ".orientation_cache.json"
 SQUARE_TOLERANCE = 0.05
+_UNROUTABLE_NAME_RE = re.compile(r"[\ud800-\udfff]")
 
 
 # ----- data_dir + metadata --------------------------------------------
@@ -199,13 +207,16 @@ def thumb_version(folder: str, filename: str) -> str:
     return _thumb_version(source) if source is not None else "0"
 
 
+def _size(ctx: dict[str, Any], prefix: str) -> tuple[int, int]:
+    try:
+        return int(ctx.get(f"{prefix}_w") or 0), int(ctx.get(f"{prefix}_h") or 0)
+    except (TypeError, ValueError, OverflowError):
+        return 0, 0
+
+
 def _cell_size_query(ctx: dict[str, Any]) -> str:
     """``?w=&h=`` for the cell being drawn, or "" when the host didn't say."""
-    try:
-        w = int(ctx.get("cell_w") or 0)
-        h = int(ctx.get("cell_h") or 0)
-    except (TypeError, ValueError):
-        return ""
+    w, h = _size(ctx, "cell")
     return f"?w={w}&h={h}" if w > 0 and h > 0 else ""
 
 
@@ -219,27 +230,51 @@ def _target_size(raw_w: str | None, raw_h: str | None) -> tuple[int, int] | None
     return min(w, SIZED_MAX_EDGE), min(h, SIZED_MAX_EDGE)
 
 
-def _sized_path(
-    data_dir: Path, folder_name: str, filename: str, source: Path, target: tuple[int, int]
-) -> Path:
-    stem = _thumb_path(data_dir, folder_name, filename, source).stem
-    return data_dir / SIZED_DIR / f"{stem}__{target[0]}x{target[1]}"
+def _source_stamp(stat: os.stat_result) -> list[int]:
+    return [stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size, stat.st_ino]
 
 
-def _ensure_sized(source: Path, dest_stem: Path, target: tuple[int, int]) -> Path | None:
+def _sized_path(data_dir: Path, source: Path, target: tuple[int, int] | None) -> Path:
+    # Equal-sized panes must not share pixels across similar names or
+    # replacements that preserve timestamps. Match the orientation cache.
+    identity = hashlib.sha256(os.fsencode(source))
+    with contextlib.suppress(OSError):
+        identity.update(str(_source_stamp(source.stat())).encode())
+    stem = identity.hexdigest()
+    size = f"{target[0]}x{target[1]}" if target else "full"
+    return data_dir / SIZED_DIR / f"{stem}__{size}"
+
+
+def _with_ext(stem: Path, ext: str) -> Path:
+    """``stem`` with ``ext`` added. Not ``with_suffix``: the stem holds the
+    image's own name, dot and all, and ``with_suffix`` cut it at that dot,
+    taking the date and the size off the end. Every size of an image then
+    shared one copy, and a replaced file kept the copy made from the old one."""
+    return stem.parent / (stem.name + ext)
+
+
+def _ensure_sized(
+    source: Path, dest_stem: Path, target: tuple[int, int] | None, *, always: bool = False
+) -> Path | None:
     """A copy of ``source`` just covering ``target``, or None to serve the
     file itself: it is no bigger than the cell (so nothing to gain, and
-    pre-dithered artwork keeps its exact pixels) or Pillow can't read it."""
+    pre-dithered artwork keeps its exact pixels) or Pillow can't read it.
+
+    ``always`` is for a file no browser can draw (HEIC): a copy is made
+    whatever its size, at the file's own size when there is no ``target`` or
+    the cell is larger, and None then means only that it could not be read."""
     for suffix in (".jpg", ".png"):
-        if dest_stem.with_suffix(suffix).exists():
-            return dest_stem.with_suffix(suffix)
+        if _with_ext(dest_stem, suffix).exists():
+            return _with_ext(dest_stem, suffix)
     try:
         with Image.open(source) as opened:
             fmt = opened.format
             width, height = exif_size(opened)
-            scale = max(target[0] / width, target[1] / height)
+            scale = max(target[0] / width, target[1] / height) if target else 1.0
             if scale > 0.98:
-                return None
+                if not always:
+                    return None
+                scale = 1.0
             size = (max(1, round(width * scale)), max(1, round(height * scale)))
             # JPEG/MPO can shrink in the decoder, before EXIF rotation loads
             # the pixels. Keep the final size based on the original header.
@@ -248,9 +283,12 @@ def _ensure_sized(source: Path, dest_stem: Path, target: tuple[int, int]) -> Pat
             ImageOps.exif_transpose(opened, in_place=True)
             dest_stem.parent.mkdir(parents=True, exist_ok=True)
             photo = fmt in ("JPEG", "MPO", "HEIF", "WEBP")
-            dest = dest_stem.with_suffix(".jpg" if photo else ".png")
+            dest = _with_ext(dest_stem, ".jpg" if photo else ".png")
             tmp = dest.with_suffix(dest.suffix + ".tmp")
-            with opened.resize(size, Image.Resampling.LANCZOS) as img:
+            resized = (
+                opened.copy() if scale == 1.0 else opened.resize(size, Image.Resampling.LANCZOS)
+            )
+            with resized as img:
                 if photo:
                     with img.convert("RGB") as rgb:
                         rgb.save(tmp, format="JPEG", quality=SIZED_JPEG_QUALITY, optimize=True)
@@ -357,7 +395,7 @@ def _orientation_of(source: Path) -> tuple[int, int, str] | None:
     try:
         with Image.open(source) as img:
             w, h = exif_size(img)
-    except (OSError, UnidentifiedImageError, ValueError):
+    except (OSError, UnidentifiedImageError, ValueError, Image.DecompressionBombError):
         return None
     if h == 0:
         return None
@@ -376,6 +414,8 @@ def _filter_by_orientation(
     folder_segment: str,
     desired: str | frozenset[str],
     data_dir: Path,
+    *,
+    first_only: bool = False,
 ) -> list[Path]:
     wanted = frozenset([desired]) if isinstance(desired, str) else desired
     cache = _load_orient_cache(data_dir)
@@ -383,24 +423,60 @@ def _filter_by_orientation(
     kept: list[Path] = []
     for p in images:
         try:
-            mtime = int(p.stat().st_mtime)
+            stat = p.stat()
+            mtime = int(stat.st_mtime)
         except OSError:
             continue
         key = f"{folder_segment}/{p.name}"
         entry = cache.get(key)
-        if not entry or entry.get("mtime") != mtime:
+        # Split partners must still match after an external sync that kept
+        # the previous timestamp. Legacy entries are refreshed on first use.
+        stamp = _source_stamp(stat)
+        if not entry or entry.get("mtime") != mtime or (first_only and entry.get("stamp") != stamp):
             measured = _orientation_of(p)
             if measured is None:
                 continue
             w, h, orient = measured
             entry = {"mtime": mtime, "w": w, "h": h, "orientation": orient}
+            entry["stamp"] = stamp
             cache[key] = entry
             dirty = True
         if entry["orientation"] in wanted:
             kept.append(p)
+            if first_only:
+                break
     if dirty:
         _save_orient_cache(data_dir, cache)
     return kept
+
+
+def _split_partner(
+    primary: Path,
+    images: list[Path],
+    folder_segment: str,
+    data_dir: Path,
+    size: tuple[int, int],
+    sequential: bool,
+) -> tuple[str, Path] | None:
+    """Look for a second picture only when the first is opposite to the cell."""
+    w, h = size
+    if len(images) < 2 or w <= 0 or h <= 0 or abs(w / h - 1) <= SQUARE_TOLERANCE:
+        return None
+    desired = "portrait" if w > h else "landscape"
+    measured = _orientation_of(primary)
+    if measured is None or measured[2] != desired:
+        return None
+
+    # A mate never consumes a second cursor position. In sequential mode
+    # look ahead in folder order and wrap once, including for previews.
+    index = images.index(primary)
+    candidates = images[index + 1 :] + images[:index]
+    if not sequential:
+        random.shuffle(candidates)
+    mates = _filter_by_orientation(candidates, folder_segment, desired, data_dir, first_only=True)
+    if not mates:
+        return None
+    return ("row" if w > h else "column"), mates[0]
 
 
 # Mirrors ``DEVICE_ID_RE`` in app/device_service.py: registry ids are lower
@@ -459,6 +535,7 @@ def shown_files(
     """Of ``names`` in ``folder``, the ones a render with these options and
     ``ctx`` picks from, in order: what the Lineups page lists for a frame."""
     data_dir = _data_dir()
+    names = [name for name in names if not _UNROUTABLE_NAME_RE.search(name)]
     path = _folder_path(folder, data_dir)
     if path is None:
         return names
@@ -501,7 +578,9 @@ def fetch(
     data_dir = Path(ctx["data_dir"])
     folder_name = options.get("folder") or ""
     folder = _folder_path(folder_name, data_dir)
-    images = _list_images(folder)
+    # A linked POSIX folder can expose undecodable bytes as surrogate
+    # characters. They cannot travel through the widget's UTF-8 image route.
+    images = [p for p in _list_images(folder) if not _UNROUTABLE_NAME_RE.search(p.name)]
     if not images:
         return {
             "error": f"No images in '{folder_name or ROOT_FOLDER_VALUE}'. "
@@ -514,17 +593,20 @@ def fetch(
     # (app/step_items.py) pins one photo by name so a render shows exactly
     # the picture that was chosen. It skips the orientation filter and never
     # moves the album's cursor.
+    split = (options.get("orientation") or "any").lower() == "splitview"
     pinned = str(options.get("file") or "")
     if pinned:
         match = next((p for p in images if p.name == pinned), None)
         if match is not None:
             return {
-                "url": f"/plugins/picture_gallery/folders/{folder_segment}/{match.name}"
+                "url": f"/plugins/picture_gallery/folders/{folder_segment}/{quote(match.name)}"
                 + _cell_size_query(ctx),
                 "filename": match.name,
                 "folder": folder_segment,
                 "count": len(images),
             }
+        if split or _UNROUTABLE_NAME_RE.search(pinned):
+            return {"error": "The pinned photo is no longer available.", "url": None}
     images, orientation = _shown_images(images, folder_segment, options, ctx, data_dir)
     if not images:
         return {
@@ -535,6 +617,8 @@ def fetch(
     mode = options.get("mode", "random")
     if mode == "sequential":
         suffix = f"_{orientation}" if orientation != "any" else ""
+        if split:
+            suffix = ".splitview"
         # The cursor is per device (#209). Keyed by folder and orientation
         # alone it was global: two dashboards pointing at the same folder
         # shared one position and each advanced it, so a panel woken between
@@ -586,13 +670,46 @@ def fetch(
     else:
         chosen = random.choice(images)
 
-    return {
-        "url": f"/plugins/picture_gallery/folders/{folder_segment}/{chosen.name}"
-        + _cell_size_query(ctx),
+    base = f"/plugins/picture_gallery/folders/{folder_segment}/"
+    query = _cell_size_query(ctx)
+    result: dict[str, Any] = {
+        "url": base + quote(chosen.name) + query,
         "filename": chosen.name,
         "folder": folder_segment,
         "count": len(images),
     }
+    if split:
+        w, h = _size(ctx, "cell")
+        if w <= 0 or h <= 0:
+            w, h = _size(ctx, "panel")
+        pair = _split_partner(
+            chosen, images, folder_segment, data_dir, (w, h), mode == "sequential"
+        )
+        if pair:
+            layout, mate = pair
+            value = options.get("pair_gap")
+            try:
+                gap = min(100, max(0, float(2 if value is None else value)))
+            except (TypeError, ValueError, OverflowError):
+                gap = 0
+            # Match the rendered gap cap and round up for fractional panes.
+            axis = w if layout == "row" else h
+            edge = math.ceil((axis - min(gap, axis / 2)) / 2)
+            pane_w, pane_h = (edge, h) if layout == "row" else (w, edge)
+            pane = f"?w={pane_w}&h={pane_h}"
+            # Center crops at native resolution, even after one pane fails.
+            if options.get("scale") == "center":
+                pane = query = ""
+                result["url"] = base + quote(chosen.name)
+            result.update(
+                pair_layout=layout,
+                pair_gap=gap,
+                pair_primary_url=base + quote(chosen.name) + pane,
+                pair_mate_url=base + quote(mate.name) + pane,
+                pair_mate_full_url=base + quote(mate.name) + query,
+                pair_filename=mate.name,
+            )
+    return result
 
 
 def choices(name: str) -> list[dict[str, Any]]:
@@ -642,6 +759,35 @@ def list_folder_files(folder: str) -> list[str]:
     if folder and folder != ROOT_FOLDER_VALUE and not _FOLDER_NAME_RE.match(folder):
         return []
     return [p.name for p in _list_images(_folder_path(folder, data_dir))]
+
+
+def list_folder_stamps(folder: str) -> dict[str, str]:
+    """Public: ``filename -> "size:mtime_ns"`` for a folder's images, in the
+    same order as :func:`list_folder_files`, from one scan of the folder with
+    one stat a file. The offline-album producer uses it to tell that a file
+    was replaced under the same name (#684) without reading any image."""
+    data_dir = _data_dir()
+    if folder and folder != ROOT_FOLDER_VALUE and not _FOLDER_NAME_RE.match(folder):
+        return {}
+    target = _folder_path(folder, data_dir)
+    if target is None:
+        return {}
+    found: dict[str, str] = {}
+    try:
+        with os.scandir(target) as entries:
+            for entry in entries:
+                if Path(entry.name).suffix.lower() not in ALLOWED_SUFFIXES:
+                    continue
+                try:
+                    if not entry.is_file():
+                        continue
+                    st = entry.stat()
+                except OSError:
+                    continue
+                found[entry.name] = f"{st.st_size}:{st.st_mtime_ns}"
+    except OSError:
+        return {}
+    return {p.name: found[p.name] for p in sorted(target / name for name in found)}
 
 
 # ----- storage adapter (public, for the Companion API) ----------------
@@ -749,6 +895,17 @@ def rendition_path(folder: str, filename: str) -> Path | None:
     return _ensure_rendition(source, _rendition_path(_data_dir(), folder, filename, source))
 
 
+def jpeg_copy_path(folder: str, filename: str) -> Path | None:
+    """Cached full-size JPEG copy of a HEIC or HEIF image, made on first ask.
+    None when the image is unreadable. For consumers that can't take the
+    stored format; the stored file is never touched."""
+    source = resolve_image_path(folder, filename)
+    if source is None:
+        return None
+    data_dir = _data_dir()
+    return _ensure_sized(source, _sized_path(data_dir, source, None), None, always=True)
+
+
 def allowed_suffixes() -> frozenset[str]:
     return ALLOWED_SUFFIXES
 
@@ -823,19 +980,21 @@ def blueprint() -> Blueprint:
         if target_dir is None or not target_dir.exists() or not target_dir.is_dir():
             abort(404)
         target = _target_size(request.args.get("w"), request.args.get("h"))
-        if target is not None:
-            source_str = safe_join(str(target_dir), filename)
-            source = Path(source_str) if source_str is not None else None
-            if (
-                source is not None
-                and source.is_file()
-                and source.suffix.lower() in ALLOWED_SUFFIXES
-            ):
-                sized = _ensure_sized(
-                    source, _sized_path(data_dir, folder, filename, source, target), target
-                )
-                if sized is not None:
-                    return send_file(sized, conditional=True)
+        source_str = safe_join(str(target_dir), filename)
+        source = Path(source_str) if source_str is not None else None
+        readable = (
+            source is not None and source.is_file() and source.suffix.lower() in ALLOWED_SUFFIXES
+        )
+        if readable and source is not None and source.suffix.lower() in HEIF_SUFFIXES:
+            # Never the file itself: nothing that asks here can draw it.
+            copy = _ensure_sized(source, _sized_path(data_dir, source, target), target, always=True)
+            if copy is None:
+                abort(404)
+            return send_file(copy, conditional=True)
+        if target is not None and readable and source is not None:
+            sized = _ensure_sized(source, _sized_path(data_dir, source, target), target)
+            if sized is not None:
+                return send_file(sized, conditional=True)
         return send_from_directory(target_dir, filename)
 
     @bp.get("/folders/<folder>/<path:filename>/thumb")

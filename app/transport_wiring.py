@@ -34,7 +34,8 @@ from app import (
     overlay_sync,
     renderer_loader,
 )
-from app.device_service import awake_poll_interval_s
+from app.device_loader import drop_battery_readings, marked_no_battery
+from app.device_service import PICPAK_CHROMA_KINDS, awake_poll_interval_s
 from app.discovery import DiscoveryCache, device_id_from_status_topic
 from app.embedded_broker import EmbeddedBroker
 from app.ha_discovery import HomeAssistantDiscovery
@@ -43,10 +44,10 @@ from app.network import detect_base_url
 from app.ota import report as ota_report_module
 from app.palette_profiles import PaletteProfileStore
 from app.push import PushManager
-from app.renderer import BrowserPool
+from app.renderer import BrowserPool, active_browser_pool
 from app.state.event_log import EventLog
 from app.state.page_store import PageStore
-from app.state.settings_store import SettingsStore
+from app.state.settings_store import SettingsStore, is_truthy
 from app.transport import BrokerConfig, MqttTransport
 
 logger = logging.getLogger(__name__)
@@ -78,14 +79,9 @@ def _current_browser_pool(app: Flask) -> BrowserPool | None:
     """Return the warm BrowserPool when the App-settings toggle is on,
     else None. PushManager calls this per render so a live toggle change
     switches the pipeline without a rebuild. When the toggle is flipped
-    off, ``_apply_app_settings_change`` stops the pool to free the
+    off, ``_apply_broker_change`` stops the pool to free the
     resident Chromium memory."""
-    pool: BrowserPool | None = app.config.get("BROWSER_POOL")
-    if pool is None:
-        return None
-    settings: SettingsStore = app.config["SETTINGS_STORE"]
-    app_section = settings.get_section("app")
-    return pool if _truthy(app_section.get("keep_browser_warm", True)) else None
+    return active_browser_pool(app)
 
 
 def _under_pytest(app: Flask) -> bool:
@@ -93,14 +89,6 @@ def _under_pytest(app: Flask) -> bool:
     built with ``testing=True`` or (to keep the auth gate) ``testing=False``
     and then flagged. Same check the heartbeat uses."""
     return bool(app.testing or app.config.get("TESTING") or os.environ.get("PYTEST_CURRENT_TEST"))
-
-
-def _truthy(value: object) -> bool:
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, str):
-        return value.strip().lower() in ("1", "true", "yes", "on")
-    return bool(value)
 
 
 def _is_reloader_watcher(dev: bool) -> bool:
@@ -379,6 +367,11 @@ def record_status_heartbeat(
     received_at = time.time()
     prev_entry = status_cache.get(device.id, {})
     prev = prev_entry.get("parsed", {})
+    # A display marked "No battery (powered)": neither this beat's reading nor
+    # the last one kept is carried on (#704).
+    if marked_no_battery(device):
+        prev = dict(prev)
+    drop_battery_readings(device, parsed, prev)
     merged = merge_status_parsed(prev, parsed)
     entry: dict[str, Any] = {"received_at": received_at, "parsed": merged}
     # OTA state report (#121): a device speaking OTA reports where it is in the
@@ -532,6 +525,19 @@ def record_status_heartbeat(
     elif restart_prev is not None:
         entry["restart"] = restart_prev
     status_cache[device.id] = entry
+    if getattr(device, "kind_of", None) in PICPAK_CHROMA_KINDS:
+        from app.chroma import picpak
+
+        changed = picpak.receive_display(app, device, parsed)
+        capability_changed = prev.get("picpak_chroma") != merged.get("picpak_chroma")
+        if "PUSH_MANAGER" in app.config and (
+            changed
+            or (
+                capability_changed
+                and picpak.options(app.config["SETTINGS_STORE"], device.id)["mode"] == "photo"
+            )
+        ):
+            app.config["PUSH_MANAGER"].repaint_picpak(device.id)
     # Persist the merged heartbeat so a restart seeds the cache with the
     # last known readings (the store skips steady beats itself). A parse
     # error keeps the previous good snapshot.
@@ -799,7 +805,7 @@ def _rebuild_transport(
     # set, default the transport to talk to it on the embedded bind
     # address. When the operator's also set credentials we feed them
     # back into the transport so it can auth against its own broker.
-    embedded_enabled = _truthy(broker_raw.get("embedded_enabled"))
+    embedded_enabled = is_truthy(broker_raw.get("embedded_enabled"))
     # Inside HA the bundled Mosquitto add-on is already listening on
     # 1883; bringing up our own broker on the same host causes pointless
     # confusion (which one are devices actually talking to?) and, when
@@ -1058,6 +1064,9 @@ def _rebuild_transport(
             app.config["HA_DISCOVERY"] = None
     else:
         app.config["HA_DISCOVERY"] = None
+        states = app.config.get("DEVICE_ROTATION_STATE_STORE")
+        if states is not None:
+            states.clear_lineup_overrides()
 
     # OpenDisplay-via-HA publisher: re-attach to the freshly built
     # PUSH_MANAGER (same reason HA discovery is restarted above; the old
@@ -1165,7 +1174,7 @@ def _rebuild_transport(
         except Exception:
             logger.exception("stopping previous mDNS advertiser")
         app.config.pop("MDNS_ADVERTISER", None)
-    if _truthy(app_section.get("mdns_enabled")) and not testing:
+    if is_truthy(app_section.get("mdns_enabled")) and not testing:
         # DETECTED_HTTP_PORT is captured on the first request; at boot fall
         # back to the env/default. Only the SRV record cares about the port
         # , the tesserae.local A record resolves regardless.

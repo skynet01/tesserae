@@ -642,7 +642,7 @@
   :root[data-ui="paper"] .topbar {
     background: var(--t-surface);
     border-bottom: 1px solid var(--t-border);
-    padding-block: 8px;
+    padding: 5px max(12px, env(safe-area-inset-right)) 5px max(12px, env(safe-area-inset-left));
     min-height: 56px;
     box-sizing: border-box;
   }
@@ -709,10 +709,13 @@
    leaves the top bar: the charge list lives in the sheet and a low one
    is a chip. Desktop keeps the sidebar; the classic design is untouched. */
 @media (max-width: 900px) {
-  :root[data-ui="paper"] body.admin {
-    padding-bottom: calc(64px + env(safe-area-inset-bottom, 0px));
-    /* The device page's save bar measures from this (settings.css). */
-    --dx-save-bar-offset: calc(64px + env(safe-area-inset-bottom, 0px));
+  :root[data-ui="paper"] body.admin:has(> .tabbar):not(:has(main.first-run)) {
+    --phone-nav-height: calc(64px + env(safe-area-inset-bottom, 0px));
+    --dx-save-bar-offset: var(--phone-nav-height);
+    padding-bottom: var(--phone-nav-height);
+  }
+  :root[data-ui="paper"]:has(.tabbar) {
+    scroll-padding-bottom: calc(72px + env(safe-area-inset-bottom, 0px));
   }
   :root[data-ui="paper"] .nav-toggle,
   :root[data-ui="paper"] .topbar > .topbar-batteries--topbar,
@@ -729,51 +732,66 @@
     bottom: 0;
     z-index: 510;
     display: grid;
-    grid-template-columns: repeat(5, minmax(0, 1fr));
-    height: calc(64px + env(safe-area-inset-bottom, 0px));
-    padding-bottom: env(safe-area-inset-bottom, 0px);
+    grid-template-columns: 1fr minmax(78px, 1fr) 1fr 1fr 1fr;
+    height: var(--phone-nav-height);
+    padding: 0 env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
     box-sizing: border-box;
     background: var(--t-surface);
     border-top: 1px solid var(--t-border);
   }
-  :root[data-ui="paper"] .tabbar > a,
-  :root[data-ui="paper"] .tabbar > button {
+  :root[data-ui="paper"] .tabbar > :is(a, button) {
     display: flex;
     flex-direction: column;
     align-items: center;
     justify-content: center;
-    gap: 4px;
+    gap: 3px;
     min-height: 44px;
+    min-width: 0;
     margin: 0;
     padding: 0;
     border: 0;
-    border-radius: 0;
     background: transparent;
     box-shadow: none;
     color: var(--t-fg-soft);
-    font: inherit;
-    font-size: 11px;
-    font-weight: 500;
-    line-height: 1;
+    font: 500 11px/1.2 var(--t-font);
     text-decoration: none;
     cursor: pointer;
+    touch-action: manipulation;
+    -webkit-tap-highlight-color: transparent;
   }
-  :root[data-ui="paper"] .tabbar > a .ph,
-  :root[data-ui="paper"] .tabbar > a .ph-fill,
-  :root[data-ui="paper"] .tabbar > button .ph,
-  :root[data-ui="paper"] .tabbar > button .ph-fill {
+  :root[data-ui="paper"] .tabbar i {
+    display: grid;
+    place-items: center;
+    width: min(52px, 88%);
+    height: 29px;
+    border-radius: 10px;
     font-size: 22px;
     line-height: 1;
   }
-  :root[data-ui="paper"] .tabbar > .is-active,
+  :root[data-ui="paper"] body:not(.nav-open) .tabbar > .is-active,
   :root[data-ui="paper"] .tabbar > [aria-expanded="true"] {
-    color: var(--t-fg);
-    font-weight: 600;
+    color: var(--p-red);
+    font-weight: 700;
   }
-  :root[data-ui="paper"] .tabbar > a:focus-visible,
-  :root[data-ui="paper"] .tabbar > button:focus-visible {
-    outline: 0;
-    box-shadow: inset var(--t-ring);
+  :root[data-ui="paper"] body:not(.nav-open) .tabbar > .is-active i,
+  :root[data-ui="paper"] .tabbar > [aria-expanded="true"] i,
+  :root[data-ui="paper"] .tabbar > :active i {
+    background: var(--t-accent-soft);
+  }
+  :root[data-ui="paper"] .tabbar > :focus-visible {
+    outline: 2px solid var(--t-accent);
+    outline-offset: -3px;
+    border-radius: 10px;
+  }
+  :root[data-ui="paper"] .tabbar [aria-expanded="false"] .ph-x,
+  :root[data-ui="paper"] .tabbar [aria-expanded="true"] .ph-dots-three-outline {
+    display: none;
+  }
+  :root[data-ui="paper"] body:has(#ada-window:not([hidden])) .tabbar {
+    display: none;
+  }
+  :root[data-ui="paper"] :is(#job-tray, #agent-follow) {
+    bottom: calc(var(--phone-nav-height, 0px) + 12px);
   }
 
   /* More: the drawer rises as a sheet, stopping above the tab bar. */
@@ -783,17 +801,23 @@
     right: 0;
     bottom: 0;
     width: auto;
-    max-height: calc(100vh - 72px);
-    padding: 8px 8px calc(72px + env(safe-area-inset-bottom, 0px));
+    max-height: calc(100dvh - 64px);
+    padding: 12px 8px calc(var(--phone-nav-height, 0px) + 8px);
+    overscroll-behavior: contain;
+    visibility: hidden;
     border: 0;
     border-top: 1px solid var(--t-border-strong);
-    border-radius: 2px 2px 0 0;
+    border-radius: 18px 18px 0 0;
     box-shadow: none;
     transform: translateY(100%);
-    transition: transform 240ms var(--p-ease);
+    transition:
+      transform 200ms var(--p-ease),
+      visibility 0s 200ms;
   }
   :root[data-ui="paper"] body.nav-open .topnav {
+    visibility: visible;
     transform: translateY(0);
+    transition-delay: 0s;
   }
   /* The four tabbed places are not repeated in the sheet. */
   :root[data-ui="paper"] .topnav > a[data-tab] {
@@ -841,7 +865,9 @@
   :root[data-ui="paper"] .topbar-page-chips {
     display: flex;
     gap: 6px;
-    flex: none;
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow-x: auto;
   }
   :root[data-ui="paper"] .topbar-chip {
     display: inline-flex;
@@ -922,10 +948,10 @@
   /* Bars that stick to the bottom clear the tab bar. */
   :root[data-ui="paper"] .dxe-actionbar,
   :root[data-ui="paper"] .lu .lu-pending {
-    bottom: calc(64px + env(safe-area-inset-bottom, 0px));
+    bottom: var(--phone-nav-height, 0px);
   }
   :root[data-ui="paper"] .dx-save-bar--page {
-    bottom: calc(76px + env(safe-area-inset-bottom, 0px));
+    bottom: calc(var(--phone-nav-height, 0px) + 12px);
   }
 }
 @media (max-width: 900px) and (prefers-reduced-motion: reduce) {
@@ -1245,21 +1271,64 @@
   border-radius: var(--t-radius);
 }
 
-/* ----- Settings: in the sidebar ------------------------------------ */
-/* The settings areas are a dropdown in the main sidebar (_base.html,
-   _settings_nav.html), open on a settings page with the current area
-   shaded, like Widgets. So on screens that show the sidebar the settings
-   tab strip (settings_tabs macro) is not drawn; a phone, whose sidebar is
-   a drawer, keeps it as a quick switch. */
-@media (min-width: 901px) {
-  :root[data-ui="paper"] .settings-nav {
+/* Settings use the sidebar on desktop and an inline directory on phones. */
+.settings-sections,
+:root[data-ui="paper"] .settings-nav {
+  display: none;
+}
+@media (max-width: 900px) {
+  :root[data-ui="paper"] .settings-find-link,
+  :root[data-ui="paper"] .page-head-cta:has(> .settings-find-link:only-child) {
     display: none;
+  }
+  :root[data-ui="paper"] .settings-sections {
+    display: block;
+    background: var(--t-surface);
+    border: 1px solid var(--t-border);
+    border-radius: var(--t-radius);
+    margin: 0 0 16px;
+  }
+  .settings-sections summary,
+  .settings-sections a {
+    display: flex;
+    align-items: center;
+    min-height: 44px;
+    gap: 9px;
+    padding: 6px 12px;
+    cursor: pointer;
+    color: var(--t-fg);
+    font: 500 14px/1.35 var(--t-font);
+    list-style: none;
+  }
+  .settings-sections summary::-webkit-details-marker {
+    display: none;
+  }
+  .settings-sections summary span {
+    margin-left: auto;
+    color: var(--t-muted);
+    font-size: 13px;
+  }
+  .settings-sections[open] summary i:last-child {
+    transform: rotate(180deg);
+  }
+  .settings-sections nav {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 152px), 1fr));
+    border-top: 1px solid var(--t-border);
+    padding: 6px;
+  }
+  .settings-sections a {
+    border-radius: var(--t-radius-sm);
+  }
+  .settings-sections a[aria-current] {
+    background: var(--p-selected);
+    color: var(--t-accent-ink);
   }
 }
 
 /* ----- Raised sheets --------------------------------------------- */
 /* Content groups sit on sheets: the surface colour with a 1px edge and
-   2px corners, on a ground one step darker than the surface. Rows inside a
+   rounded corners, on a ground one step darker than the surface. Rows inside a
    sheet are divided by hairlines. Boxes beyond that are kept only for
    floating layers (menus, popovers, dialogs) and panel previews. */
 :root[data-ui="paper"] .card,
@@ -1267,7 +1336,7 @@
 :root[data-ui="paper"] .dx-devtable {
   background: var(--t-surface);
   border: 1px solid var(--p-sheet-edge);
-  border-radius: 2px;
+  border-radius: var(--t-radius-lg);
   padding: 24px 28px;
   box-shadow: none;
 }
@@ -1371,7 +1440,7 @@
 :root[data-ui="paper"] .dx-dashtable .dx-qtile {
   background: var(--t-surface-sunk);
   border: 0;
-  border-radius: 2px;
+  border-radius: var(--t-radius);
   padding: 14px 16px;
   gap: 6px;
 }
@@ -1411,7 +1480,7 @@
   color: var(--t-fg-soft);
 }
 :root[data-ui="paper"] .dx-refresh {
-  border-radius: 2px;
+  border-radius: var(--t-radius);
 }
 :root[data-ui="paper"] .dx-refresh select,
 :root[data-ui="paper"] .dx-refresh input[type="number"] {
@@ -1438,7 +1507,7 @@
 :root[data-ui="paper"] .dx-stat-tiles {
   background: var(--t-surface);
   border: 1px solid var(--p-sheet-edge);
-  border-radius: 2px;
+  border-radius: var(--t-radius-lg);
   padding: 16px 12px;
 }
 :root[data-ui="paper"] .dx-stat-tile {
@@ -1480,35 +1549,32 @@
   }
 }
 
-/* ----- Corners: 2px everywhere, square in the sidebars --------------- */
-/* The dx-* surfaces hard-code their own radii (8-16px) rather than using
-   the radius tokens, so cap every element here (2px). Round things stay
-   round: switches, radios, status dots, avatars and slider knobs. */
-:root[data-ui="paper"]
-  :where(
-    body
-      *:not(svg, svg *):not([class*="dot"]):not([class*="switch"]):not([class*="toggle"]):not(
-        [class*="avatar"]
-      ):not([class*="knob"]):not([class*="thumb"]):not([role="switch"]):not([role="switch"] *):not(
-        input[type="radio"]
-      ):not(input[type="range"])
-  ) {
-  /* :where keeps this at the specificity of :root[data-ui] alone, so the
-     square-cornered rules in this file (sections, sidebar) still win. */
-  border-radius: 2px;
-}
+/* Leave component shapes (artwork, icons, switches and thumbs) to their
+   owners. Only the surrounding admin controls share the field radius. */
 :root[data-ui="paper"] .topbar,
 :root[data-ui="paper"] .topnav {
   border-radius: 0;
 }
 /* Form controls carry two-class radius rules in the settings sheets. */
 :root[data-ui="paper"]
-  :is(input, select, textarea, button):not([type="radio"]):not([type="checkbox"]):not(
-    [type="range"]
-  ):not([role="switch"]):not([class*="switch"]):not([class*="toggle"]),
+  :is(input, select, textarea, button):not(
+    :where(
+      .cx *,
+      .topbar-optin *,
+      .shell-notice *,
+      .ev2 *,
+      .lu *,
+      [type="radio"],
+      [type="checkbox"],
+      [type="range"],
+      [role="switch"],
+      [class*="switch"],
+      [class*="toggle"]
+    )
+  ),
 :root[data-ui="paper"] .seg,
 :root[data-ui="paper"] .dx-status-bar-toggle {
-  border-radius: 2px;
+  border-radius: var(--t-radius);
 }
 :root[data-ui="paper"] .topnav a,
 :root[data-ui="paper"] .topnav .nav-dropdown-link,
@@ -1521,8 +1587,8 @@
 }
 :root[data-ui="paper"] .tg,
 :root[data-ui="paper"] .tg-count,
-:root[data-ui="paper"] [class*="pill"]:not([class*="switch"]) {
-  border-radius: 2px;
+:root[data-ui="paper"] [class*="pill"]:not([class*="switch"]):not(.cx-pill, .lu-pill) {
+  border-radius: var(--t-radius-sm);
 }
 
 /* ----- Control heights --------------------------------------------- */
@@ -1647,7 +1713,7 @@
       .dx-btn-primary,
       .icon-picker-trigger,
       .dx-devtb-search,
-      .seg,
+      .seg:not(:where(.dx-hist-filter-row > .seg)),
       .preview-modes
     ):not(.dx-devtb-search input):not([type="hidden"]):not(
       :is(.dx-inset-row, .dx-updates-ctl) :is(select, button)

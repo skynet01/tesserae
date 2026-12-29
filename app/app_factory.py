@@ -1391,12 +1391,13 @@ def create_app(
     deck_routes.register(app)
     send_routes.register(app)
     history_routes.register(app)
-    from app import gemini_images, kie_images, openai_images
+    from app import gemini_images, image_server, kie_images, openai_images
 
     openai_images.bind_store(app.config.get("SETTINGS_STORE"))
     from app import renderer as _renderer
 
     _renderer.bind_settings(app.config.get("SETTINGS_STORE"))
+    image_server.bind_store(app.config.get("SETTINGS_STORE"))
     gemini_images.bind_store(app.config.get("SETTINGS_STORE"))
     kie_images.bind_store(
         app.config.get("SETTINGS_STORE"), Path(app.config["DATA_ROOT"]) / "artwork" / "kie_tasks"
@@ -1653,7 +1654,7 @@ def create_app(
             return {
                 "shell_locked": True,
                 "time_cycle": time_cycle,
-                "online_features_unanswered": False,
+                "show_online_prompt": False,
                 "nav_admin_plugins": [],
                 "nav_batteries": [],
                 "nav_devices": [],
@@ -1672,18 +1673,24 @@ def create_app(
                 "agent_editor_enabled": False,
                 "whats_new": None,
             }
-        # Installs that never answered the opt-in question (skipped the wizard,
-        # or predate it) get a one-click prompt in the header until they do.
-        online_unanswered = False
-        if store is not None and "online_features" not in app_settings:
+        # The wizard has its own choice. Never offer it twice, or to an install
+        # already participating through the old firmware setting.
+        show_online_prompt = False
+        if (
+            store is not None
+            and (not has_request_context() or request.blueprint != "onboarding")
+            and online.can_offer_online_features(app_settings)
+            and not online.is_ephemeral()
+        ):
             try:
-                online_unanswered = onboarding.is_onboarded(store) and not online.is_ephemeral()
+                show_online_prompt = onboarding.is_onboarded(store)
             except Exception:
-                online_unanswered = False
+                show_online_prompt = False
+        nav_devices = _collect_nav_devices(app)
         return {
             "shell_locked": False,
             "time_cycle": time_cycle,
-            "online_features_unanswered": online_unanswered,
+            "show_online_prompt": show_online_prompt,
             "nav_admin_plugins": sorted(
                 (p for p in registry.plugins.values() if p.has_admin),
                 key=lambda p: p.name.lower(),
@@ -1691,7 +1698,7 @@ def create_app(
             "nav_batteries": _collect_battery_status(app),
             # Every device instance by name: Settings > Devices lists them in
             # the sidebar for quick switching.
-            "nav_devices": _collect_nav_devices(app),
+            "nav_devices": nav_devices,
             # Heard-but-unregistered devices; lights the topbar chip that
             # links to the Devices tab with the register rows opened.
             "nav_discovered": _collect_discovered(app),
@@ -1735,6 +1742,7 @@ def create_app(
             # Whether the toast may offer to open the canvas editor. The MCP
             # surface and the editor are separately gated, so with the editor
             # off the toast narrates but doesn't link anywhere.
+            "control_panels_enabled": native_routes.is_on(),
             "agent_editor_enabled": experiments.is_enabled("composer"),
             # The pictured list of what a new version brought, raised as a
             # dialog once after an update. None on every other request. See
@@ -1746,17 +1754,16 @@ def create_app(
                     onboarded=store is not None and _safe_onboarded(store),
                 ),
                 str(app.config.get("APP_VERSION") or ""),
+                display_count=len(nav_devices),
             ),
         }
 
     @app.get("/")
     def index() -> Response:
-        # First run (password set, but setup not finished) lands in the
-        # wizard. Once onboarded, Send is the default destination, link
-        # clicks from HA etc. all want to push something.
+        # Leave first run and classic installs on their existing paths.
         if not onboarding.is_onboarded(settings):
             return redirect(url_for("onboarding.index"))
-        return redirect(url_for("send.index"))
+        return redirect(onboarding.home_url(settings))
 
     @app.get("/renders/<path:filename>")
     def renders(filename: str) -> Response:

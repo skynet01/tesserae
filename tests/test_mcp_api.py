@@ -82,6 +82,109 @@ def test_remote_with_token_ok(app: Flask) -> None:
     assert resp.status_code == 200
 
 
+def _remote_get(app: Flask, token: str) -> int:
+    resp = app.test_client().get(
+        "/api/mcp/catalog",
+        headers={"Authorization": f"Bearer {token}"},
+        environ_overrides=_REMOTE,
+    )
+    return int(resp.status_code)
+
+
+def test_each_listed_token_authorises_and_a_revoked_one_stops(app: Flask) -> None:
+    from app import mcp_tokens
+
+    _enable(app)
+    store = app.config["SETTINGS_STORE"]
+    # The single token from before, then one for each of two more computers.
+    _set_token(app, "s3cret-token")
+    laptop = mcp_tokens.add_token(store, "Laptop")
+    work = mcp_tokens.add_token(store, "Work Mac")
+
+    assert _remote_get(app, "s3cret-token") == 200
+    assert _remote_get(app, laptop.token) == 200
+    assert _remote_get(app, work.token) == 200
+    assert _remote_get(app, laptop.token + work.token) == 401
+
+    mcp_tokens.revoke_token(store, laptop.id)
+    assert _remote_get(app, laptop.token) == 401
+    assert _remote_get(app, "s3cret-token") == 200
+    assert _remote_get(app, work.token) == 200
+
+
+def test_a_call_records_when_its_token_was_last_used_once_a_minute(
+    app: Flask, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app import mcp_tokens
+
+    _enable(app)
+    store = app.config["SETTINGS_STORE"]
+    laptop = mcp_tokens.add_token(store, "Laptop")
+    work = mcp_tokens.add_token(store, "Work Mac")
+    clock = {"now": 2_000_000_000.0}
+    monkeypatch.setattr(mcp_tokens.time, "time", lambda: clock["now"])
+
+    # A call that is refused records nothing.
+    assert _remote_get(app, "wrong") == 401
+    assert mcp_tokens.get_token(store, laptop.id).last_used_at == 0.0
+
+    assert _remote_get(app, laptop.token) == 200
+    assert mcp_tokens.get_token(store, laptop.id).last_used_at == clock["now"]
+    assert mcp_tokens.get_token(store, work.id).last_used_at == 0.0
+
+    # A burst inside the minute does not write the tokens again.
+    written: list[dict] = []
+    real = store.patch_section
+
+    def counting(section: str, values: dict) -> None:
+        if mcp_tokens.TOKENS_KEY in values:
+            written.append(values)
+        real(section, values)
+
+    monkeypatch.setattr(store, "patch_section", counting)
+    first_use = clock["now"]
+    for step in (1.0, 20.0, 59.0):
+        clock["now"] = first_use + step
+        assert _remote_get(app, laptop.token) == 200
+    assert written == []
+    assert mcp_tokens.get_token(store, laptop.id).last_used_at == first_use
+
+    clock["now"] = first_use + 61.0
+    assert _remote_get(app, laptop.token) == 200
+    assert len(written) == 1
+    assert mcp_tokens.get_token(store, laptop.id).last_used_at == first_use + 61.0
+
+
+def test_a_token_presented_from_this_computer_is_still_recorded(app: Flask) -> None:
+    from app import mcp_tokens
+
+    _enable(app)
+    store = app.config["SETTINGS_STORE"]
+    laptop = mcp_tokens.add_token(store, "Laptop")
+    resp = app.test_client().get(
+        "/api/mcp/catalog", headers={"Authorization": f"Bearer {laptop.token}"}
+    )
+    assert resp.status_code == 200
+    assert mcp_tokens.get_token(store, laptop.id).last_used_at > 0
+
+
+def test_no_token_reaches_a_log_line(app: Flask, caplog: pytest.LogCaptureFixture) -> None:
+    import logging
+
+    from app import mcp_tokens
+
+    _enable(app)
+    store = app.config["SETTINGS_STORE"]
+    with caplog.at_level(logging.DEBUG):
+        laptop = mcp_tokens.add_token(store, "Laptop")
+        assert _remote_get(app, laptop.token) == 200
+        assert _remote_get(app, "wrong-token-value") == 401
+        mcp_tokens.rename_token(store, laptop.id, "Old laptop")
+        mcp_tokens.revoke_token(store, laptop.id)
+    assert laptop.token not in caplog.text
+    assert "wrong-token-value" not in caplog.text
+
+
 def test_remote_with_bad_token_401(app: Flask) -> None:
     _enable(app)
     _set_token(app, "s3cret-token")
@@ -200,6 +303,55 @@ def test_devices_surface_firmware_capabilities(app: Flask) -> None:
     devices = app.test_client().get("/api/mcp/devices").get_json()["devices"]
     entry = next(d for d in devices if d["id"] == "cap_panel")
     assert entry["proto"] == {"v": 2}
+
+
+def test_devices_report_active_picpak_photo_palette(app: Flask) -> None:
+    from app.chroma import picpak
+    from app.device_service import create_instance
+    from app.mcp_api import _gamut_info
+
+    _enable(app)
+    client = app.test_client()
+    store = app.config["SETTINGS_STORE"]
+    status = app.config["DEVICE_STATUS"]
+    for key, kind in (("desk", "picpak_client"), ("wall", "picpak_4_2"), ("note", "note4c_client")):
+        assert create_instance(
+            devices=app.config["DEVICE_REGISTRY"],
+            renderers=app.config["RENDERER_REGISTRY"],
+            data_root=app.config["DEVICE_DATA_ROOT"],
+            instance_id=key,
+            kind_id=kind,
+        ).ok
+        status[key] = {"parsed": {"picpak_chroma": 1}}
+
+    def devices() -> dict[str, Any]:
+        return {d["id"]: d for d in client.get("/api/mcp/devices").get_json()["devices"]}
+
+    def assert_standard(entry: dict[str, Any]) -> None:
+        standard = _gamut_info("bwry_4")
+        assert {k: entry[k] for k in standard} == standard
+        assert "picpak_chroma" not in entry
+
+    assert_standard(devices()["desk"])
+    # The NOTE4C shares the protocol and gamut. A capability flag alone
+    # cannot opt that hardware into PicPak's photo format.
+    store.update_item("devices", "note", {"picpak_chroma": {"mode": "photo", "panel": "B"}})
+    assert_standard(devices()["note"])
+    for key, profile in (("desk", "A"), ("wall", "B"), ("desk", "C")):
+        store.update_item("devices", key, {"picpak_chroma": {"mode": "photo", "panel": profile}})
+        entry = devices()[key]
+        assert entry["gamut"] == "bwry_4" and entry["mono"] is False
+        assert "Chroma 16" in entry["color_mode"]
+        assert entry["colors"] == list(picpak.swatches(profile))
+        assert entry["blends"] == []
+        assert entry["picpak_chroma"] == {"mode": "photo", "profile": profile}
+
+    # Lose firmware support on one device and switch the other back to Native.
+    status["desk"] = {"parsed": {}}
+    store.update_item("devices", "wall", {"picpak_chroma": {"mode": "standard", "panel": "B"}})
+    current = devices()
+    assert_standard(current["desk"])
+    assert_standard(current["wall"])
 
 
 def test_render_report_extracts_overlay_slots(app: Flask, monkeypatch: pytest.MonkeyPatch) -> None:

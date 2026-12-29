@@ -9,7 +9,9 @@ copyright: AGPL-3.0-or-later. A self-hosted hobby project, built in the open.
 # docs/widget-build-prompt.md is an internal batch prompt, not a wiki page.
 # docs/marketplace-catalog-seed/ is a copy-into-new-repo scaffold for the
 # catalog repo, not user-facing wiki content.
+# The hardware tables are included in compatibility.md by gen_compatibility.py.
 exclude_docs: |
+  _data/hardware-tables.md
   widget-build-prompt.md
   marketplace-catalog-seed/
 
@@ -100,6 +102,7 @@ nav:
   - Home Assistant integration: install/home-assistant.md
   - Companion snapshot retention: integrations/companion-data-retention.md
   - Companion Bluetooth status: integrations/companion-bluetooth-status.md
+  - Companion native screen previews: integrations/companion-native-previews.md
   - Spotify widget on Home Assistant: install/spotify-home-assistant.md
   - Install a client: install/clients.md
   - Set up a device: install/devices.md
@@ -108,6 +111,7 @@ nav:
   - Touch interactions: install/touch.md
   - Control panels (experimental): install/control-panels.md
   - Dashboards:
+      - Build with Tess: dashboards/tess.md
       - Custom CSS: dashboards/custom-css.md
       - Export and import: dashboards/export-import.md
   - REST transport (no broker): install/rest-transport.md
@@ -133,9 +137,11 @@ nav:
       - Seeed reTerminal E-Series: hardware/seeed.md
       - PicPak 4.2" BWRY (community firmware): hardware/picpak.md
       - ZecTrix NOTE4C Devkit (community firmware): hardware/note4c.md
+      - Samsung EM32DX (community client): hardware/samsung-em32dx.md
   - Screens & compatibility: compatibility.md
   - Widgets:
       - Bundled widgets: widgets/gallery.md
+      - Transit stops: widgets/gtfs.md
       - Community catalog: widgets/community.md
       - Stability tiers: widgets/tiers.md
   - Widget development:
@@ -161,7 +167,9 @@ nav:
       - OpenAPI spec & SDK generation: dev/openapi.md
   - Build dashboards with AI (MCP): dev/mcp.md
   - MCP servers (install & use): dev/mcp-servers.md
-  - HOWTOs:
+  - How-tos:
+      - Community guides: howtos/index.md
       - Embedded Transit Board: howtos/transit-board-embed.md
+      - Mastering Scheduling: howtos/mastering-scheduling.md
   - Privacy: privacy.md
   - Credits: credits.md

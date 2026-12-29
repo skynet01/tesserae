@@ -280,7 +280,7 @@ Tesserae includes 37 widgets. To add your own, put its folder under `plugins/<id
 
     ![ha_media](../screenshots/widgets/ha_media.png)
 
-    Now-playing tile for a Home Assistant media_player entity, title, artist, album, album art, progress bar with elapsed / remaining stamps, and a track-deterministic SVG waveform glyph. A blurred copy of the album art bleeds behind the body so the cell picks up the album's palette. Requires the Home Assistant Core plugin.
+    Shows the track, artist, album and cover art from a Home Assistant media player. When the player reports its position and duration, a progress bar shows elapsed and total time. The optional background tint comes from the cover art. Requires the Home Assistant Core plugin.
 
     **Sizes:** `sm` `md` `lg`
 
@@ -336,7 +336,7 @@ Tesserae includes 37 widgets. To add your own, put its folder under `plugins/<id
 
     ![picture_gallery](../screenshots/widgets/picture_gallery.png)
 
-    Folder-based image rotation, full bleed. Manage folders + uploads at Widgets → Gallery. Supports internal folders (uploaded to the appliance) and external pointers to any directory on the host. Optional orientation filter + random or sequential rotation.
+    Folder-based image rotation, full bleed. Manage folders + uploads at Widgets → Gallery. Supports internal folders (uploaded to the appliance) and external pointers to any directory on the host. Random or sequential rotation, orientation filters and Split view for opposite-shape pairs.
 
     **Sizes:** `sm` `md` `lg` &middot; **Tier:** Local
 
@@ -350,7 +350,7 @@ Tesserae includes 37 widgets. To add your own, put its folder under `plugins/<id
 
     ---
 
-    Approaching vehicles at a stop (or two), from any GTFS feed. Presets for the NYC Subway and BART, live times and delays from GTFS-RT TripUpdates, service alerts, vehicle positions, and an optional split-by-direction board.
+    Combine departures from saved stops or configure a single board. Includes live predictions, service alerts and vehicle positions from compatible GTFS feeds.
 
     **Sizes:** `xs` `sm` `md` `lg`
 

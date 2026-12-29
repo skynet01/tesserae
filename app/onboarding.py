@@ -1,7 +1,7 @@
 """First-run setup wizard.
 
-A guided four-step flow that takes a fresh install from "password set" to
-"a dashboard on a panel": welcome → broker → device → dashboard. It's a
+A guided flow that takes a fresh install from "password set" to
+"a dashboard on a panel": preferences → transport → device → agent → dashboard. It's a
 thin orchestration layer, each step reuses the real services
 (``device_service`` for instances, the push manager, the settings store),
 so nothing here duplicates business logic.
@@ -16,7 +16,6 @@ mypy --strict applies to this module, see pyproject.toml.
 from __future__ import annotations
 
 import time
-import uuid
 from typing import Any
 
 from flask import (
@@ -32,37 +31,29 @@ from flask import (
 )
 from werkzeug.wrappers import Response
 
-from app import agent_page, device_service, ha_options, whats_new
+from app import agent_page, device_service, ha_options, online, whats_new
 from app.device_loader import DeviceRegistry
 from app.discovery import DiscoveryCache
-from app.layouts import LAYOUTS_BY_SLUG, to_panel_pixels
 from app.network import detect_local_ip, docker_bridge_ip_warning, url_host
 from app.panel import (
     PANEL_PRESET_CHOICES,
     PANEL_PRESETS,
     panel_overrides_from_form,
-    resolve_panel_for_page,
-    resolve_settings_panel,
 )
 from app.push import PushManager
 from app.settings.field_defs import _TZ_CHOICES
-from app.state.page_store import Cell, Page, PageStore
+from app.state.page_store import Page, PageStore
 from app.state.settings_store import SettingsStore
 from app.tz_resolve import _resolve_iana_timezone
+from app.welcome import welcome_page
 
 bp = Blueprint("onboarding", __name__, url_prefix="/onboarding")
 
-# ``share`` sits right after the welcome so every install sees the opt-in
-# question before the steps where setup is commonly abandoned (broker, device).
-STEPS: tuple[str, ...] = ("welcome", "share", "timezone", "broker", "device", "dashboard")
+# Skip the consent step when the server already has an answer.
+STEPS: tuple[str, ...] = ("welcome", "share", "timezone", "broker", "device", "agent", "dashboard")
 STEP_LABELS: dict[str, str] = {
     "welcome": "Welcome",
-    # The online-features opt-in. Placed just before the dashboard step so the
-    # consent screen always lands inside the linear wizard: the dashboard step
-    # hands off to the editor (Edit / freeform), which would otherwise let
-    # someone leave the flow before this was ever shown. Off unless the user
-    # says yes here.
-    "share": "Help out",
+    "share": "Privacy",
     # Timezone slots in right after welcome because it's foundational:
     # the scheduler interprets every fire time against it. Surfaced
     # during onboarding so users on Docker / bare metal explicitly
@@ -73,15 +64,11 @@ STEP_LABELS: dict[str, str] = {
     # save_broker), but the user-facing label now reflects the v0.52.2
     # reframe to a transport choice. REST users don't touch a broker
     # at all.
-    "broker": "Transport",
-    "device": "Device",
+    "broker": "Connection",
+    "device": "Display",
+    "agent": "Assistant",
     "dashboard": "Dashboard",
 }
-# Widget the starter dashboard drops into its single cell, a clock needs
-# no API keys or config, so it paints on the very first push.
-STARTER_PLUGIN = "clock_analog"
-
-
 # -- app.config accessors ----------------------------------------------
 
 
@@ -184,9 +171,9 @@ _DONE = {
 }
 
 
-def _progress(current: str) -> list[dict[str, Any]]:
+def _progress(current: str, steps: tuple[str, ...]) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
-    for key in STEPS:
+    for key in steps:
         done = _DONE[key]() if key in _DONE else False
         out.append({"key": key, "label": STEP_LABELS[key], "done": done, "current": key == current})
     return out
@@ -208,11 +195,17 @@ def step(step: str) -> Response | str:
         # An install being set up has no earlier version, so the "what's new"
         # dialog has nothing to tell it: start it level with this release.
         whats_new.mark_new_install(_settings(), str(current_app.config.get("APP_VERSION") or ""))
+    offer = online.can_offer_online_features(_settings().get_section("app"))
+    if step == "share" and not offer:
+        return redirect(url_for("onboarding.step", step="timezone"))
+    steps = STEPS if offer else tuple(key for key in STEPS if key != "share")
     ctx: dict[str, Any] = {
         "step": step,
-        "steps": _progress(step),
-        "step_index": STEPS.index(step),
-        "step_count": len(STEPS),
+        "show_fuji": bool(current_app.config["PLUGIN_REGISTRY"].get("date_scenic")),
+        "steps": _progress(step, steps),
+        "step_index": steps.index(step),
+        "step_count": len(steps),
+        "offer_online": offer,
     }
     if step == "timezone":
         app_section = _settings().get_section("app")
@@ -264,6 +257,9 @@ def step(step: str) -> Response | str:
     elif step == "device":
         app_section = _settings().get_section("app")
         ctx["default_transport"] = str(app_section.get("default_transport") or "rest")
+        if request.args.get("usb") == "1":
+            ctx.update(usb_pairing=True, bridge_warning=docker_bridge_ip_warning())
+            return render_template("onboarding.html", **ctx)
         # When the user picked REST on the previous step, offer to
         # issue a pairing code right here so a freshly-flashed firmware
         # can register against this server without the user backtracking
@@ -307,6 +303,9 @@ def step(step: str) -> Response | str:
         # Panel-preset chrome (mirrors Settings → Devices' add form).
         ctx["panel_preset_choices"] = PANEL_PRESET_CHOICES
         ctx["panel_presets"] = PANEL_PRESETS
+    elif step == "agent":
+        ctx.update(agent_page.connect_context(back_to=request.path, keep={"connect": "1"}))
+        ctx["agent_state"] = agent_page.poll_state()
     elif step == "dashboard":
         ctx["pages"] = [{"id": p.id, "name": p.name} for p in _pages().list()]
         # The second way to a first dashboard: ask an AI agent for it. The
@@ -447,7 +446,7 @@ def register_discovered(discovered_id: str) -> Response:
 
 @bp.post("/dashboard")
 def create_starter() -> Response:
-    """Build a ready-to-paint starter dashboard (a single clock cell),
+    """Build a ready-to-paint starter dashboard,
     bound to the first registered device so it sizes to that panel."""
     page = _build_starter_page(_pages(), _settings(), _devices())
     _pages().save(page)
@@ -482,7 +481,15 @@ def save_share() -> Response:
     sends the install's first heartbeat straight away, so a trial that never
     reaches the daemon's boot delay still counts."""
     enabled = request.form.get("online_features") in ("1", "true", "on")
-    _settings().patch_section("app", {"online_features": enabled})
+    if not online.can_offer_online_features(_settings().get_section("app")):
+        return redirect(url_for("onboarding.step", step="timezone"))
+    _settings().patch_section(
+        "app",
+        {
+            "online_features": enabled,
+            "online_features_prompt_dismissed": not enabled,
+        },
+    )
     if enabled:
         from app import heartbeat as _heartbeat
 
@@ -497,11 +504,16 @@ def save_share() -> Response:
     return redirect(url_for("onboarding.step", step="timezone"))
 
 
+def home_url(settings: SettingsStore) -> str:
+    classic = (settings.get_section("app") or {}).get("ui_design") == "classic"
+    return url_for("send.index" if classic else "auth.displays")
+
+
 @bp.post("/skip")
 def skip() -> Response:
     mark_onboarded(_settings())
     flash("Setup skipped, you can configure everything under Settings.", "ok")
-    return redirect(url_for("send.index"))
+    return redirect(home_url(_settings()))
 
 
 @bp.post("/finish")
@@ -509,7 +521,7 @@ def finish() -> Response:
     settings = _settings()
     mark_onboarded(settings)
     flash("You're all set.", "ok")
-    return redirect(url_for("send.index"))
+    return redirect(home_url(_settings()))
 
 
 # -- helpers ------------------------------------------------------------
@@ -523,12 +535,8 @@ def _int(raw: str | None, default: int) -> int:
 
 
 def _build_starter_page(pages: PageStore, settings: SettingsStore, devices: DeviceRegistry) -> Page:
-    """A one-cell clock dashboard bound to the first registered instance
-    (so it inherits that device's panel size + routing). Falls back to the
-    virtual panel when no device is registered yet."""
+    """Use the first registered display, or the virtual panel if there is none."""
     instance = next((d for d in devices.all() if d.kind_of is not None), None)
-    device_id = instance.id if instance is not None else None
-
     taken = {p.id for p in pages.list()}
     page_id = "welcome"
     n = 2
@@ -536,23 +544,7 @@ def _build_starter_page(pages: PageStore, settings: SettingsStore, devices: Devi
         page_id = f"welcome-{n}"
         n += 1
 
-    page = Page(
-        id=page_id,
-        name="Welcome",
-        device_ids=[device_id] if device_id else [],
-        cells=[],
-    )
-    panel = (
-        resolve_panel_for_page(page, devices, settings)
-        if device_id
-        else resolve_settings_panel(settings)
-    )
-    layout = LAYOUTS_BY_SLUG["1_cell"]
-    cells = [
-        Cell(id=uuid.uuid4().hex[:8], plugin=STARTER_PLUGIN, x=x, y=y, w=w, h=h)
-        for x, y, w, h in to_panel_pixels(layout, panel.w, panel.h)
-    ]
-    return page.model_copy(update={"cells": cells})
+    return welcome_page(page_id, instance, devices, settings, current_app.config["PLUGIN_REGISTRY"])
 
 
 def register(app: Flask) -> None:

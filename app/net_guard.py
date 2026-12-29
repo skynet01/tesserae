@@ -83,7 +83,7 @@ def _ip_blocked(addr: str, *, allow_local: bool) -> bool:
         return True
     # Loopback + RFC1918 private (+ other reserved bogons): strict by
     # default, permitted for operator flows (same-host / LAN capture).
-    return not allow_local and (ip.is_loopback or ip.is_private or ip.is_reserved)
+    return not allow_local and (not ip.is_global or ip.is_reserved or ip.is_loopback)
 
 
 _NAT64 = ipaddress.ip_network("64:ff9b::/96")
@@ -194,9 +194,8 @@ def assert_public_url(url: str) -> None:
     routes, which must never reach the operator's LAN. This is only the
     initial-URL check: fetch / render paths that follow redirects must ALSO
     run in strict mode (``fetch_bytes(allow_local=False)`` re-validates every
-    hop; the webpage renderer's request interceptor guards each Chromium
-    navigation), because this call alone can't see a redirect to a private
-    host."""
+    hop and the strict browser context checks each connection). The initial
+    check alone cannot see a redirect to a private host."""
     _validate_url(url, allow_local=False)
 
 
@@ -307,6 +306,28 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
         except Exception:
             sock.close()
             raise
+
+
+_LAN_RANGES = tuple(
+    ipaddress.ip_network(cidr)
+    for cidr in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7")
+)
+
+
+def local_connection(
+    host: str, port: int, *, tls: bool, timeout: float
+) -> http.client.HTTPConnection:
+    """One pinned connection to a loopback or LAN service. No proxy or redirect."""
+    addresses = resolve_checked(host, port, allow_local=True)
+    for address in addresses:
+        ip = ipaddress.ip_address(address)
+        if not ip.is_loopback and not any(ip in network for network in _LAN_RANGES):
+            raise BlockedURLError("expected a local address")
+    if tls:
+        return _PinnedHTTPSConnection(
+            host, port=port, pinned=addresses, context=ssl.create_default_context(), timeout=timeout
+        )
+    return _PinnedHTTPConnection(host, port=port, pinned=addresses, timeout=timeout)
 
 
 class _PinnedHTTPHandler(urllib.request.HTTPHandler):

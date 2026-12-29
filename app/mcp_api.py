@@ -11,8 +11,9 @@ Everything here reuses the panels editor's own helpers (:mod:`app.panels_routes`
 so the agent path and the UI path stay identical; nothing is reimplemented.
 
 Auth (checked in :func:`_gate`): the surface is reachable from a direct loopback
-connection without a token (a co-located agent needs zero config), OR with the
-stored MCP token presented as ``Authorization: Bearer <token>`` (a remote agent).
+connection without a token (a co-located agent needs zero config), OR with one
+of the stored MCP tokens presented as ``Authorization: Bearer <token>`` (a remote
+agent; one token for each computer, see :mod:`app.mcp_tokens`).
 A request relayed by a proxy (any forwarding header) always needs the token. The
 whole blueprint is gated behind the ``mcp`` feature switch, on by default and
 switchable off in Settings → System, in which case it 404s.
@@ -23,7 +24,6 @@ from __future__ import annotations
 import json
 import logging
 import re
-import secrets
 import time
 import uuid
 from pathlib import Path
@@ -33,23 +33,23 @@ from flask import Blueprint, Flask, abort, current_app, g, jsonify, request, url
 from pydantic import ValidationError
 from werkzeug.wrappers import Response
 
-from app import agent_activity, agent_log, experiments, mcp_bridge
+from app import agent_activity, agent_log, experiments, mcp_bridge, mcp_tokens
 from app import panels_routes as _pr
 from app.auth import _is_loopback
 from app.panels_schema import CATALOG_FIELDS, build_catalog
 from app.state.panel_store import CanvasLayout, CanvasPage, ConfigInput
 from app.state.settings_store import SettingsStore
 from app.touch_spec import PRIMITIVE_KINDS
-from app.webhook_routes import _presented_token, generate_token
+from app.webhook_routes import _presented_token
 
 bp = Blueprint("mcp_api", __name__, url_prefix="/api/mcp")
 
 logger = logging.getLogger(__name__)
 
 _EXPERIMENT = "mcp"
-# Where the MCP token lives in settings. ``_secret`` suffix → SecretBox-encrypted
-# at rest, same convention as the webhook token.
-_TOKEN_KEY = "mcp_token_secret"
+# The key the single MCP token lived under. It is still read: see
+# :mod:`app.mcp_tokens`, which holds the list that replaced it.
+_TOKEN_KEY = mcp_tokens.LEGACY_KEY
 
 
 # -- token storage ------------------------------------------------------
@@ -61,16 +61,21 @@ def _settings() -> SettingsStore:
 
 
 def mcp_token(settings: SettingsStore) -> str | None:
-    """The stored MCP token, or None when one hasn't been generated yet."""
-    raw = settings.get_section("app").get(_TOKEN_KEY) or ""
-    return raw.strip() or None
+    """The oldest stored MCP token, or None when none has been made.
+
+    From when there was one token. Any token in :func:`app.mcp_tokens.list_tokens`
+    authorises; this is for a caller that wants one, or to know there is one.
+    """
+    tokens = mcp_tokens.list_tokens(settings)
+    return tokens[0].token if tokens else None
 
 
 def rotate_token(settings: SettingsStore) -> str:
-    """Generate a fresh MCP token, persist it, and return it."""
-    token = generate_token()
-    settings.patch_section("app", {_TOKEN_KEY: token})
-    return token
+    """Make a fresh value for the oldest token, or the first token when there
+    is none, persist it, and return it. The other tokens are not touched."""
+    tokens = mcp_tokens.list_tokens(settings)
+    made = mcp_tokens.replace_token(settings, tokens[0].id) if tokens else None
+    return (made or mcp_tokens.add_token(settings)).token
 
 
 # -- auth + feature gate ---------------------------------------------
@@ -93,6 +98,10 @@ def _gate() -> Response | None:
             "(make one on the Agent page), or call from localhost.",
         )
     mcp_bridge.record_request(_settings(), request.headers.get("User-Agent", ""))
+    used = g.get("mcp_token_used")
+    if used is not None:
+        # At most one settings write a minute for each token.
+        mcp_tokens.note_used(_settings(), used)
     g.mcp_started = time.monotonic()
     return None
 
@@ -208,22 +217,22 @@ def token_is_authorised() -> bool:
     Shared with CSRF protection: loopback alone cannot exempt a browser's
     cross-origin request, even though it authenticates a native local agent.
     """
-    stored = mcp_token(_settings())
-    presented = _presented_token(request)
-    # compare_digest accepts only ASCII strings, including a hand-edited key.
-    return bool(
-        stored
-        and presented
-        and stored.isascii()
-        and presented.isascii()
-        and secrets.compare_digest(presented, stored)
-    )
+    # Any listed token authorises: constant time against each, and the ASCII
+    # guard, are in mcp_tokens.match. The one that matched is kept for the
+    # gate, which records when it was last used.
+    found = mcp_tokens.match(_settings(), _presented_token(request))
+    if found is not None:
+        g.mcp_token_used = found
+    return found is not None
 
 
 def _authorised() -> bool:
     """A direct loopback caller is trusted (a co-located agent needs zero
-    config); anything else presents the stored MCP token as a bearer token."""
-    return _direct_loopback() or token_is_authorised()
+    config); anything else presents a stored MCP token as a bearer token."""
+    # The token is looked at first, so one presented from this computer still
+    # has its time of use recorded.
+    by_token = token_is_authorised()
+    return _direct_loopback() or by_token
 
 
 def _err(status: int, message: str, **extra: Any) -> Response:
@@ -1038,7 +1047,7 @@ def widget_render(key: str) -> Response:
 
     from app.composer import SIZE_DIMENSIONS, clamp_screenshot_dim
     from app.panels_schema import fragments_of
-    from app.renderer import RenderRequest, render_to_png, to_loopback_url
+    from app.renderer import RenderRequest, active_browser_pool, render_to_png, to_loopback_url
 
     plugin = _pr._registry().get(key)
     if plugin is None:
@@ -1088,7 +1097,7 @@ def widget_render(key: str) -> Response:
     try:
         png = render_to_png(
             RenderRequest(url=url, viewport_w=w, viewport_h=h),
-            pool=current_app.config.get("BROWSER_POOL"),
+            pool=active_browser_pool(current_app),
         )
     except Exception as err:
         return _err(503, f"render unavailable: {type(err).__name__}: {err}")
@@ -1213,6 +1222,7 @@ def devices() -> Response:
     local storage and navigates decks without a network round trip. All are
     read-only facts about the hardware; their absence just means those
     features silently don't apply there."""
+    from app.chroma import picpak
     from app.panel import device_panel
 
     reg = current_app.config.get("DEVICE_REGISTRY")
@@ -1239,6 +1249,17 @@ def devices() -> Response:
                 entry["touch"] = True
             status = status_cache.get(d.id) if isinstance(status_cache, dict) else None
             if isinstance(status, dict):
+                photo = picpak.active_photo_options(d, status, current_app.config["SETTINGS_STORE"])
+                if photo is not None:
+                    # Keep the declared hardware gamut. The active profile's
+                    # indexed shades replace the four-ink blend recipes.
+                    profile = photo["panel"]
+                    entry.update(
+                        color_mode=f"Chroma 16 · Photo (16 shades, profile {profile})",
+                        colors=list(picpak.swatches(profile)),
+                        blends=[],
+                        picpak_chroma={"mode": "photo", "profile": profile},
+                    )
                 overlay_cap = status.get("overlay")
                 if isinstance(overlay_cap, dict):
                     # max_targets = how many tap zones get instant echo on
@@ -1572,6 +1593,7 @@ def set_canvas(page_id: str) -> Response:
         return _err(400, "body must be a JSON object")
     # Force server-owned fields; the agent supplies the layout only.
     doc_in = {**body, "id": page_id, "name": str(body.get("name") or page.name)}
+    doc_in.setdefault("style", page.canvas.style if page.canvas else page.style)
     doc_in.setdefault("device_ids", list(page.device_ids))
     els = doc_in.get("els")
     if isinstance(els, list):
@@ -1987,7 +2009,7 @@ def _render_png(page_id: str, layout: CanvasLayout, *, fresh: bool = False) -> b
     """Screenshot the shared ``/compose/<id>`` target at the canvas dims, the same
     path a device push and the editor preview use. ``fresh`` re-fetches widget
     data (skips the last-good fallback + widget caches via ``ctx["fresh"]``)."""
-    from app.renderer import RenderRequest, render_to_png, to_loopback_url
+    from app.renderer import RenderRequest, active_browser_pool, render_to_png, to_loopback_url
 
     path = url_for("composer.compose", page_id=page_id)
     if fresh:
@@ -1995,7 +2017,7 @@ def _render_png(page_id: str, layout: CanvasLayout, *, fresh: bool = False) -> b
     url = to_loopback_url(request.host_url.rstrip("/") + path)
     return render_to_png(
         RenderRequest(url=url, viewport_w=layout.w, viewport_h=layout.h),
-        pool=current_app.config.get("BROWSER_POOL"),
+        pool=active_browser_pool(current_app),
     )
 
 
@@ -2306,12 +2328,14 @@ def build_render_report(
         + (", diag: (" + _DIAG_JS + ")()" if debug else "")
         + " })"
     )
+    from app.renderer import active_browser_pool
+
     ir = InspectRequest(
         render=RenderRequest(url=url, viewport_w=page.canvas.w, viewport_h=page.canvas.h),
         script=combined,
         diagnostics=debug,
     )
-    report = inspect_composed(ir, pool=current_app.config.get("BROWSER_POOL"))
+    report = inspect_composed(ir, pool=active_browser_pool(current_app))
     renderer_diag: dict[str, Any] = {}
     if debug and isinstance(report, dict) and "diagnostics" in report:
         renderer_diag = report.get("diagnostics") or {}
@@ -2625,7 +2649,13 @@ def measure_text() -> Response:
     if not items:
         return _err(400, "provide {text, ...} or {items:[{text, ...}]}")
     items = items[:200]
-    from app.renderer import InspectRequest, RenderRequest, inspect_composed, to_loopback_url
+    from app.renderer import (
+        InspectRequest,
+        RenderRequest,
+        active_browser_pool,
+        inspect_composed,
+        to_loopback_url,
+    )
 
     path = url_for("composer.compose_measure")
     url = to_loopback_url(request.host_url.rstrip("/") + path)
@@ -2634,7 +2664,7 @@ def measure_text() -> Response:
         render=RenderRequest(url=url, viewport_w=400, viewport_h=200), script=script
     )
     try:
-        measured = inspect_composed(ir, pool=current_app.config.get("BROWSER_POOL"))
+        measured = inspect_composed(ir, pool=active_browser_pool(current_app))
     except Exception as err:
         return _err(502, f"measure failed: {type(err).__name__}: {err}")
     return jsonify({"items": measured if isinstance(measured, list) else []})

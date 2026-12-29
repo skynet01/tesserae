@@ -52,6 +52,86 @@ def _register(app: Flask, client: FlaskClient) -> dict[str, str]:
     return {"Authorization": f"Bearer {token}"}
 
 
+def _quiet_now(app: Flask, *, sleep: bool, touch_off: bool, inside: bool = True) -> None:
+    """A quiet window for every device: one it is inside now (began an hour
+    ago, ends in two), or one that opens in two hours."""
+    from datetime import UTC, datetime, timedelta
+
+    now = datetime.now(UTC).replace(second=0, microsecond=0)
+    start = now - timedelta(hours=1) if inside else now + timedelta(hours=2)
+    end = now + timedelta(hours=2) if inside else now + timedelta(hours=3)
+    app.config["SETTINGS_STORE"].patch_section(
+        "app",
+        {
+            "timezone": "UTC",
+            "quiet_hours_enabled": True,
+            "quiet_hours_start": start.strftime("%H:%M"),
+            "quiet_hours_end": end.strftime("%H:%M"),
+            "quiet_hours_sleep": sleep,
+            "quiet_hours_touch_off": touch_off,
+        },
+    )
+
+
+def _native_heartbeat_config(app: Flask) -> dict[str, Any]:
+    client = app.test_client()
+    auth = _register(app, client)
+    assert (
+        client.post("/devices/native/sticky/enabled.json", json={"enabled": True}).status_code
+        == 200
+    )
+    resp = client.post("/api/v1/device/sticky/status", headers=auth, json={})
+    assert resp.status_code == 200
+    config = resp.get_json()["config"]
+    assert isinstance(config, dict)
+    return config
+
+
+def test_a_scene_sleeps_through_quiet_hours_and_is_told_touch_is_off(app: Flask) -> None:
+    """A screen drawing a scene takes its sleep from the config block, which
+    carried the scene's own pace and nothing of quiet hours, and it wakes to a
+    tap whatever touch_enabled says: it checked in and answered a finger all
+    night (firmware #157)."""
+    _quiet_now(app, sleep=True, touch_off=True)
+    config = _native_heartbeat_config(app)
+    scene_pace = native_routes.wake_every_s(native_routes.DEFAULT_SCENE)
+    # To the end of the window, two hours off, and not the scene's pace.
+    assert config["sleep_interval_s"] > scene_pace
+    assert 2 * 3600 - 120 <= config["sleep_interval_s"] <= 2 * 3600 + 120
+    assert config["touch_quiet"] is True
+
+
+@pytest.mark.parametrize("touch_off", [False, True])
+def test_a_scene_does_not_wake_in_quiet_hours_that_start_first(
+    app: Flask, monkeypatch: pytest.MonkeyPatch, touch_off: bool
+) -> None:
+    """The window opens in two hours and the scene wakes in two and a half:
+    it sleeps to the end, an hour later (#797). To turn touch off the screen
+    has to be told inside the window, so then it keeps that wake."""
+    pace = 9000
+    monkeypatch.setattr(native_routes, "wake_every_s", lambda _scene: pace)
+    _quiet_now(app, sleep=True, touch_off=touch_off, inside=False)
+    asleep = _native_heartbeat_config(app)["sleep_interval_s"]
+    if touch_off:
+        assert asleep == pace
+    else:
+        assert 3 * 3600 - 120 <= asleep <= 3 * 3600 + 120
+
+
+def test_a_scene_keeps_its_pace_and_its_touch_when_quiet_hours_do_not_ask(app: Flask) -> None:
+    _quiet_now(app, sleep=False, touch_off=False)
+    config = _native_heartbeat_config(app)
+    assert config["sleep_interval_s"] == native_routes.wake_every_s(native_routes.DEFAULT_SCENE)
+    assert "touch_quiet" not in config
+
+
+def test_a_scene_keeps_its_pace_outside_the_quiet_window(app: Flask) -> None:
+    _quiet_now(app, sleep=True, touch_off=True, inside=False)
+    config = _native_heartbeat_config(app)
+    assert config["sleep_interval_s"] == native_routes.wake_every_s(native_routes.DEFAULT_SCENE)
+    assert "touch_quiet" not in config
+
+
 def _parse(chunk: str) -> tuple[str, Any]:
     name, _, rest = chunk.partition("\n")
     return name[7:], json.loads(rest.partition("data: ")[2].strip())
@@ -937,8 +1017,14 @@ def test_a_calendar_s_events_carry_what_a_page_about_one_shows(
 
 def test_a_sleeping_screen_wakes_as_often_as_its_scene_needs(app: Flask) -> None:
     page = {"id": "a", "root": {"type": "grid", "children": [{"type": "value", "bind": "t"}]}}
+    until_page = {
+        "id": "u",
+        "root": {"type": "col", "children": [{"type": "text", "until": "arrivals.0.at"}]},
+    }
     clock = {"id": "b", "root": {"type": "col", "children": [{"type": "clock"}]}}
     assert native_routes.wake_every_s({"pages": [page]}) == 900
+    assert native_routes.wake_every_s({"pages": [until_page]}) == 900
+    assert native_routes.wake_every_s({"pages": [until_page], "wake_every": 60}) == 60
     assert native_routes.wake_every_s({"pages": [page, clock]}) == 60
     assert native_routes.wake_every_s({"pages": [page, clock], "wake_every": 3600}) == 3600
     assert native_routes.wake_every_s({"pages": [page], "wake_every": 5}) == 30
@@ -2151,3 +2237,92 @@ def test_the_editor_is_told_what_will_not_draw(app: Flask) -> None:
         "/devices/native/sticky/warnings.json", data="{", content_type="application/json"
     )
     assert bad.status_code == 400
+
+
+def test_first_draft_is_empty_and_stale_editor_saves_are_refused(app: Flask) -> None:
+    client = app.test_client()
+    auth = _register(app, client)
+    url = "/devices/native/sticky/scene.json?panel=main"
+    draft = client.get(url)
+    assert draft.status_code == 200
+    assert draft.get_json()["pages"][0]["root"]["children"] == []
+    assert draft.get_json()["look"] == "studio"
+    assert (
+        client.get("/api/v1/device/sticky/native/scene", headers=auth).get_json()["pages"]
+        == native_routes.DEFAULT_SCENE["pages"]
+    )
+    assert client.get(url.replace("main", "missing")).status_code == 404
+    headers = {"If-Match": draft.headers["ETag"]}
+    saved = client.put(url, json=SCENE, headers=headers)
+    assert saved.status_code == 200
+    assert saved.get_json()["revision"] == client.get(url).get_etag()[0]
+    assert client.put(url, json=draft.get_json(), headers=headers).status_code == 412
+    assert client.get(url).get_json() == SCENE
+
+
+def test_missing_lock_is_not_unlocked_or_operable(
+    app: Flask, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = app.test_client()
+    _register(app, client)
+    device = app.config["DEVICE_REGISTRY"].get("sticky")
+    calls = []
+
+    class House:
+        state = "unavailable"
+
+        @classmethod
+        def get_state(cls, target: str) -> dict[str, str]:
+            return {"state": cls.state}
+
+        @staticmethod
+        def call_service(domain: str, name: str, data: dict[str, Any]) -> None:
+            calls.append((domain, name))
+
+    monkeypatch.setattr(native_routes, "_ha_module", lambda _: House)
+    scene = {**SCENE, "actions": {"door": {"ha": "lock.unlock", "entity_id": "lock.front"}}}
+    native_routes.save_scene(device, scene)
+    sources = {
+        "status": {"ha": "lock.front", "lock_status": True},
+        "legacy": {"ha": "lock.front", "on_state": "locked"},
+    }
+    for state in ("unavailable", "jammed", "unlocking"):
+        House.state = state
+        got = client.post("/devices/native/sticky/preview.json", json={"sources": sources})
+        assert got.get_json()["values"] == {"status": state, "legacy": None}
+        assert native_routes.run_action(app, device, "door", None)
+    assert not calls
+    House.state = "locked"
+    assert native_routes.run_action(app, device, "door", None) is None
+    assert calls == [("lock", "unlock")]
+
+
+def test_legacy_lock_only_offers_a_guarded_toggle_in_a_known_state(
+    app: Flask, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = app.test_client()
+    _register(app, client)
+    device = app.config["DEVICE_REGISTRY"].get("sticky")
+
+    class House:
+        state = "jammed"
+        calls = 0
+
+        @classmethod
+        def get_state(cls, key: str) -> dict[str, str]:
+            cls.calls += 1
+            return {"state": cls.state}
+
+    monkeypatch.setattr(native_routes, "_ha_module", lambda _: House)
+    scene = {**SCENE, "sources": {"lamp": {"ha": "lock.front", "on_state": "locked"}}}
+    native_routes.save_scene(device, scene)
+    sent = native_routes.device_scene(device)
+    switch, status = sent["pages"][0]["root"]["children"]
+    assert switch["guard"] and status["type"] == "state"
+    result = native_routes.resolve_values(app, device, sent)
+    assert result[switch["while"]] is False and result[status["bind"]] == "jammed"
+    assert House.calls == 1
+    House.state = "locked"
+    result = native_routes.resolve_values(app, device, sent)
+    assert result[switch["while"]] is True and result[switch["bind"]] is True
+    assert native_routes.load_scene(device) == scene

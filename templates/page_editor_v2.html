@@ -31,6 +31,7 @@
 {% set _sb_frac = ((_sb_cell.h / panel.h) if _sb_cell else 0) %}
 {% set _font_options = [] %}{% for f in fonts %}{% set _ = _font_options.append({'value': f.id, 'label': f.name}) %}{% endfor %}
 {% set _page_styles = [
+  {'value': 'bento', 'label': 'Bento', 'group': 'Neutral styles'},
   {'value': 'standard', 'label': 'Standard · Helvetica', 'group': 'Neutral styles'},
   {'value': 'display', 'label': 'Display · grotesk poster', 'group': 'Neutral styles'},
   {'value': 'editorial', 'label': 'Editorial · soft serif', 'group': 'Neutral styles'},
@@ -42,6 +43,7 @@
   {'value': 'brutalist', 'label': 'Brutalist forms (typography only)', 'group': 'Movement styles'},
 ] %}
 {% set _cell_styles = [
+  {'value': 'bento', 'label': 'Bento', 'group': 'Neutral styles'},
   {'value': 'standard', 'label': 'Standard', 'group': 'Neutral styles'},
   {'value': 'display', 'label': 'Display', 'group': 'Neutral styles'},
   {'value': 'editorial', 'label': 'Editorial', 'group': 'Neutral styles'},
@@ -110,7 +112,7 @@
 {% set ns = namespace(out='') %}
 {% for opt in (cell_option_specs.get(cell.id) or plugin_cell_options.get(plugin.id, [])) if not ns.out and not opt.get('advanced') and opt.name in cell.options %}
   {% set t = opt.get('type', 'string') %}
-  {% if t not in ('boolean', 'switch', 'textarea', 'variables_textarea', 'entity_overrides', 'location_search', 'color', 'server_colour', 'days') and not opt.get('secret') and not opt.get('mask') %}
+  {% if t not in ('boolean', 'switch', 'textarea', 'variables_textarea', 'entity_overrides', 'map', 'location_search', 'color', 'server_colour', 'days') and not opt.get('secret') and not opt.get('mask') %}
     {% set v = cell.options.get(opt.name) %}
     {% set d = opt.get('default') %}
     {% if (v if v is not none else '') | string != (d if d is not none else '') | string %}
@@ -377,6 +379,7 @@
 {%- endmacro %}
 
 {% block main %}
+<h1 class="sr-only">Dashboard editor</h1>
 <div class="ev2" id="ev2"
      data-page-id="{{ page.id }}"
      data-new="{{ '1' if _is_new else '0' }}"
@@ -439,7 +442,10 @@
     {%- endif -%}
   </p>
 
-  <div class="ev2-ed">
+  {% if _is_new and not _filled %}
+  <div class="ev2-start-links"><a href="#ev2-steps">Choose display</a><a href="#ev2-preview">Preview</a></div>
+  {% endif %}
+  <div class="ev2-ed{% if _is_new and not _filled %} ev2-start{% endif %}">
     <div class="ev2-steps" id="ev2-steps">
 
       {#- ====================================================== 1 Display -#}
@@ -577,6 +583,7 @@
               {% set plugin = (plugins | selectattr('id', 'equalto', cell.plugin) | list | first) if cell.plugin else None %}
               <li class="ev2-cl{{ ' empty' if not cell.plugin }}" data-cell-id="{{ cell.id }}" data-n="{{ loop.index }}"
                   data-ev2-look-rules="{{ (widget_look_rules | default({})).get(cell.plugin, {}) | tojson | forceescape }}"
+                  data-copy-url="{{ url_for('pages.copy_cell', page_id=page.id, cell_id=cell.id) }}"
                   data-swap-url="{{ url_for('pages.swap_cells', page_id=page.id, cell_id=cell.id) }}"
                   data-widget="{{ cell.plugin or '' }}" data-item="{{ e.item or (plugin.name if plugin else cell.plugin) or '' }}"
                   data-shape="{{ shape_word(cell) }}" data-cat="{{ e.category or '' }}">
@@ -613,7 +620,7 @@
 
       {#- ====================================================== 4 Look -#}
       {% set _theme_label = ((theme_options | selectattr('value', 'equalto', page.theme or 'light') | list | first) or {}).label or page.theme %}
-      {% set _style_label = (((_page_styles | selectattr('value', 'equalto', page.style or 'standard') | list | first) or {}).label or page.style).split(' · ')[0] %}
+      {% set _style_label = (((_page_styles | selectattr('value', 'equalto', page.style or 'bento') | list | first) or {}).label or page.style).split(' · ')[0] %}
       {% set _gap_max = [60, page.gap] | max %}{% set _rad_max = [40, page.corner_radius] | max %}
       {% set _overrides = look_overrides | default([]) %}
       {% set _look_summary %}{% if _overrides %}{{ ico('warning') }} {{ _overrides | length }} widget{{ 's' if _overrides | length != 1 }} override{{ 's' if _overrides | length == 1 }} it · {% endif %}{{ _theme_label }} · {{ _style_label }} · padding {{ page.gap }}{% endset %}
@@ -645,7 +652,7 @@
             <form method="post" action="{{ url_for('pages.update', page_id=page.id) }}" class="ev2-look-form" data-ev2-look-form>
               <div class="ev2-lk">
                 <div class="ev2-of"><label for="ev2-lk-theme">Theme</label>{{ ev2_select('ev2-lk-theme', 'theme', theme_options, page.theme or 'light') }}</div>
-                <div class="ev2-of"><label for="ev2-lk-style">Style</label>{{ ev2_select('ev2-lk-style', 'style', _page_styles, page.style or 'standard') }}</div>
+                <div class="ev2-of"><label for="ev2-lk-style">Style</label>{{ ev2_select('ev2-lk-style', 'style', _page_styles, page.style or 'bento') }}</div>
                 <div class="ev2-of"><label for="ev2-lk-font">Font</label>{{ ev2_select('ev2-lk-font', 'font', _font_options, page.font, "Style's own font") }}</div>
                 <div class="ev2-of">
                   <span class="ev2-lbl" id="ev2-mat-l">Matting</span>

@@ -36,7 +36,7 @@ from collections.abc import Callable, Iterable
 from datetime import UTC, date, datetime, timedelta
 from functools import wraps
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from flask import Blueprint, Flask, current_app, g, jsonify, request, url_for
@@ -148,6 +148,7 @@ _REMINDER_PRIORITIES = frozenset(("none", "low", "medium", "high"))
 FEATURES = (
     "devices",
     "device_setup",
+    "device_display_mode",
     "device_mode_observations",
     "device_status_observations",
     "dashboards",
@@ -398,9 +399,8 @@ def _instance() -> dict[str, Any]:
 
 def _features() -> list[str]:
     """Advertised features. ``previews`` is additive and only offered when a
-    browser pool exists to prepare on-demand dashboard renders (device
-    previews serve existing renders, but the pair is advertised together so
-    the client enables the whole preview surface at once)."""
+    browser pool exists to render dashboards and native panels on demand.
+    Delivered frames are served from disk under the same feature flag."""
     feats = list(FEATURES)
     if current_app.config.get("BROWSER_POOL") is not None:
         # Both need a browser pool: previews to prepare on-demand renders,
@@ -957,6 +957,32 @@ def _nullable_int(value: Any, *, lo: int | None = None, hi: int | None = None) -
     return out
 
 
+class _NativePreview(NamedTuple):
+    metadata: dict[str, Any]
+    scene: dict[str, Any]
+
+
+def _native_preview(device: Device) -> _NativePreview | None:
+    """Describe the active native panel without resolving sources or drawing it."""
+    from app import native_routes
+
+    if current_app.config.get("BROWSER_POOL") is None or not native_routes.status_native(device):
+        return None
+    panel_id = native_routes.active_panel(device)
+    mark = native_routes.scene_mark(device, panel_id)
+    scene = native_routes.load_scene(device, panel_id)
+    width, height = native_routes.preview_size(device, scene)
+    identity = f"{device.id}:{panel_id}:{mark}:{width}x{height}"
+    return _NativePreview(
+        metadata={
+            "revision": hashlib.sha256(identity.encode()).hexdigest()[:24],
+            "width": width,
+            "height": height,
+        },
+        scene=scene,
+    )
+
+
 def _device_view(
     device: Device,
     status: dict[str, Any] | None,
@@ -1054,11 +1080,15 @@ def _device_view(
 def list_devices() -> Any:
     status_cache = _device_status()
     manager = _push_manager()
-    devices = [
-        _device_view(d, status_cache.get(d.id), manager)
-        for d in _devices().all()
-        if d.kind_of is not None  # instances only, never built-in kinds
-    ]
+    can_preview_native = "dashboards:read" in g.companion.scopes
+    devices = []
+    for device in _devices().all():
+        if device.kind_of is None:  # instances only, never built-in kinds
+            continue
+        view = _device_view(device, status_cache.get(device.id), manager)
+        if can_preview_native and (native := _native_preview(device)) is not None:
+            view["native_preview"] = native.metadata
+        devices.append(view)
     return jsonify({"devices": devices})
 
 
@@ -1088,6 +1118,103 @@ def lookup_device() -> Any:
     ]
     # Duplicate registry identities cannot establish an association either.
     return jsonify({"device_id": matches[0] if len(matches) == 1 else None})
+
+
+def _native_unavailable(device: Device, panel_name: str | None) -> str | None:
+    from app import native_routes
+    from app.semver import parse_version
+
+    # These two e-paper builds can switch back to frames. A touch panel
+    # alone is insufficient (some LCD builds only run the native UI).
+    if device.kind_of not in ("seeed_reterminal_e1003", "seeed_reterminal_sticky"):
+        return "unsupported_device"
+    if not native_routes.is_on():
+        return "feature_disabled"
+    # Parsed status merges older readings, including native: 0 after a
+    # downgrade. The hub tracks presence in the latest raw REST heartbeat.
+    # Zero is a valid scene format, so checking its truthiness fails too.
+    known = current_app.config["NATIVE_HUB"].firmware(device.id)
+    if known is None:
+        return "firmware_unknown"
+    if not known["native"]:
+        return "unsupported_firmware"
+    parsed = _device_status().get(device.id, {}).get("parsed", {})
+    fw = parsed.get("fw_version") if isinstance(parsed, dict) else None
+    # Local firmware builds may carry a suffix such as 1.74.0-dev.
+    version = parse_version(re.split(r"[-+]", fw, maxsplit=1)[0]) if isinstance(fw, str) else None
+    if not version or len(version) != 3:
+        return "firmware_unknown"
+    schema = parsed.get("native")
+    if version < (1, 69, 0) or type(schema) is not int or schema < 0:
+        return "unsupported_firmware"
+    if panel_name is None:
+        return "no_panel"
+    return None
+
+
+def _device_display_mode(device: Device) -> dict[str, Any]:
+    from app import native_routes
+
+    active = native_routes.active_panel(device)
+    name = next((p["name"] for p in native_routes.panels(device) if p["id"] == active), None)
+    if name is not None:
+        # An empty editor has a demo scene even before its first save.
+        scene = native_routes.load_scene(device, active)
+        if scene is native_routes.DEFAULT_SCENE or native_routes.scene_problem(scene):
+            name = None
+    reason = _native_unavailable(device, name)
+    return {
+        "device_id": device.id,
+        "mode": "native" if native_routes.device_enabled(device) else "frames",
+        "can_enable_native": reason is None,
+        "unavailable_reason": reason,
+        "panel_name": name,
+    }
+
+
+@bp.get("/devices/<device_id>/display-mode")
+@_require_companion("devices:read", "dashboards:read")
+def get_device_display_mode(device_id: str) -> Any:
+    """The server's selection. A sleeping display can still show its old frame."""
+    device = _devices().get(device_id)
+    if device is None or device.kind_of is None:
+        return _error("not_found", "Display not found.", 404)
+    response = jsonify(_device_display_mode(device))
+    response.cache_control.no_store = True
+    return response
+
+
+@bp.put("/devices/<device_id>/display-mode")
+@_require_companion("devices:read", "dashboards:read", "device_setup:write")
+def set_device_display_mode(device_id: str) -> Any:
+    """Toggle the selected panel for one display, keeping its content and schedule."""
+    from app import native_routes
+
+    device = _devices().get(device_id)
+    if device is None or device.kind_of is None:
+        return _error("not_found", "Display not found.", 404)
+    body = request.get_json(silent=True)
+    if (
+        not isinstance(body, dict)
+        or set(body) != {"mode"}
+        or body["mode"] not in ("frames", "native")
+    ):
+        return _error("invalid_request", "Supply a display mode of frames or native.", 400)
+    view = _device_display_mode(device)
+    if view["unavailable_reason"] == "unsupported_device":
+        return _error("native_unavailable", "This display cannot switch display modes.", 409)
+    if body["mode"] == "native" and not view["can_enable_native"]:
+        return _error("native_unavailable", "This display cannot enable its native panel.", 409)
+    # An explicit frames command also recovers a device left in native mode
+    # when the server lost its settings. Otherwise the heartbeat omits native.
+    if body["mode"] != view["mode"] or (
+        body["mode"] == "frames" and native_routes.status_native(device) is None
+    ):
+        native_routes.set_device_enabled(device, body["mode"] == "native")
+        view["mode"] = body["mode"]
+    response = jsonify(view)
+    response.cache_control.no_store = True
+    return response
 
 
 @bp.put("/devices/<device_id>/mode-observation")
@@ -2505,10 +2632,59 @@ def get_job(job_id: str) -> Any:
 # -- previews ------------------------------------------------------------
 #
 # Read-only PNG previews for the app's Displays / Dashboards cards
-# (additive `previews` feature, discussion #147). Both reuse the same
-# render machinery the internal `/preview/<device>` and
-# `/compose/<page>/preview.png` routes use, but under companion bearer auth
+# (additive `previews` feature, discussion #147). Reuse the internal
+# frame, native panel and dashboard previews under Companion bearer auth
 # and off the LAN/session-gated internal routes. No token appears in a URL.
+
+
+@bp.get("/devices/<device_id>/native-preview")
+@_require_companion("devices:read", "dashboards:read")
+def native_device_preview(device_id: str) -> Any:
+    """Render page one of the configured panel. The device navigates locally.
+
+    Never acknowledge a sent picture, publish a frame, or return the scene,
+    its sources or action definitions. A previous REST frame stays separate.
+    """
+    from app import native_routes
+
+    device = _devices().get(device_id)
+    if device is None or device.kind_of is None:
+        return _error("not_found", "No display with that id.", 404)
+    revision = request.args.get("revision")
+    native = _native_preview(device)
+    if native is None or native.metadata["revision"] != revision:
+        return _error("not_found", "No matching native panel.", 404)
+    app = current_app._get_current_object()  # type: ignore[attr-defined]
+
+    def draw() -> tuple[str, bytes]:
+        return native.metadata["revision"], native_routes.render_preview(app, device, native.scene)
+
+    hub = app.config["NATIVE_HUB"]
+    # One picture kept per display, with the revision it was drawn for. Keyed
+    # by revision, every save of the scene left its picture behind until the
+    # hub's cache was full.
+    key = f"companion-preview:{device.id}:"
+    try:
+        # Short in-memory reuse for the list and detail. The scene revision
+        # changes on edits, panel switches and changes to logical geometry.
+        drawn_for, png = hub.cached(key, 15.0, draw)
+        if drawn_for != revision:
+            hub.forget(key)
+            drawn_for, png = hub.cached(key, 15.0, draw)
+    except Exception:
+        logger.warning("Native panel preview unavailable for %s", device_id, exc_info=True)
+        return _error("not_found", "No panel preview is available.", 404)
+    current = _native_preview(device)
+    if current is None or current.metadata != native.metadata:
+        return _error("not_found", "The active native panel changed.", 404)
+    etag = hashlib.sha256(png).hexdigest()
+    if request.if_none_match.contains_weak(etag):
+        response = current_app.response_class(status=304)
+    else:
+        response = current_app.response_class(png, mimetype="image/png")
+    response.set_etag(etag)
+    response.headers["Cache-Control"] = "private, no-cache"
+    return response
 
 
 @bp.get("/devices/<device_id>/preview")
@@ -2630,6 +2806,8 @@ def dashboard_preview(dashboard_id: str) -> Any:
     )
 
     if not cache_path.exists():
+        from app.renderer import active_browser_pool
+
         preview_cache.submit(
             key=f"{dashboard_id}__{token}",
             base_url=request.host_url.rstrip("/"),
@@ -2638,7 +2816,7 @@ def dashboard_preview(dashboard_id: str) -> Any:
             height=height,
             cache_path=cache_path,
             thumb_max=PREVIEW_MAX_DIM,
-            pool=current_app.config.get("BROWSER_POOL"),
+            pool=active_browser_pool(current_app),
             timezone_id=_preview_timezone_id(),
         )
         resp = current_app.response_class(status=202)

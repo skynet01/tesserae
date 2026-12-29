@@ -188,10 +188,9 @@ APP_FIELDS: list[dict[str, Any]] = [
         "default": True,
         "group": "network",
         "help": (
-            "With Home Assistant discovery on, give HA a switch for each lineup "
-            "plus Push now, Next and Previous buttons, and a Lineup picker on each "
-            "display. Turn off to keep HA to the per-display controls; HA drops the "
-            "lineup entities when you save."
+            "On the Tesserae hub in Home Assistant, look for a switch named after each lineup. "
+            "It affects every assigned display. Use Lineup override on a display to keep only "
+            "one lineup running there. Turning these controls off clears the overrides."
         ),
     },
     {
@@ -410,7 +409,7 @@ APP_FIELDS: list[dict[str, Any]] = [
         "name": "mobile_zoom_lock",
         "type": "switch",
         "label": "Lock mobile zoom",
-        "default": True,
+        "default": False,
         "group": "display",
         "help": (
             "Prevents pinch-to-zoom and double-tap-to-zoom on the admin UI "
@@ -459,7 +458,9 @@ APP_FIELDS: list[dict[str, Any]] = [
             "push reuses it rather than launching cold. Cuts per-push render time "
             "from ~1–2 s to ~200 ms, noticeable on schedule fires and the editor. "
             "Costs ~150 MB of idle RAM; turn off if you're on a constrained host "
-            "(1 GB Pi, tight VM). Each render still runs in a fresh browser context "
+            "(1 GB Pi, tight VM). When off, RSS and Reddit feeds behind bot "
+            "protection fall back to plain HTTP (urllib) fetches instead of using "
+            "Chromium. Each render still runs in a fresh browser context "
             "so cookies / localStorage never leak between dashboards."
         ),
     },

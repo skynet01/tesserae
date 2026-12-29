@@ -32,6 +32,7 @@ import re
 import time
 import uuid
 from collections.abc import Mapping
+from copy import deepcopy
 from typing import Any, Final
 from urllib.parse import urlsplit
 
@@ -249,6 +250,26 @@ def _coerce_cell_option(field: dict[str, Any], raw: str | None, all_form: Any) -
         # a value an earlier manifest used for one of the choices (its
         # ``aliases``) is written as that choice, so the cell heals on save
         return canonical_value(field, raw)
+    if ftype == "map":
+        if raw is None:
+            return dict(field.get("default") or {})
+
+        def unique_pairs(pairs: list[tuple[str, Any]]) -> dict[str, str]:
+            result: dict[str, str] = {}
+            for key, value in pairs:
+                key = key.strip()
+                if not key or key in result or not isinstance(value, str):
+                    raise ValueError
+                result[key] = value
+            return result
+
+        try:
+            parsed_map = json.loads(raw, object_pairs_hook=unique_pairs)
+        except (TypeError, ValueError, RecursionError):
+            abort(400, "Use unique, non-empty keys and text values.")
+        if not isinstance(parsed_map, dict):
+            abort(400, "Expected a key/value map.")
+        return parsed_map
     if ftype == "multiselect":
         # Persist path: ``all_form`` is a Werkzeug MultiDict (getlist gives
         # every checked box). Preview path: ``all_form`` is a plain dict
@@ -1295,6 +1316,14 @@ def _lineups_by_page() -> dict[str, list[str]]:
     dashboard would be a member a lineup can no longer offer, so Archive is
     refused for anything listed here; Delete warns first and, once approved,
     takes the page out of these lineups."""
+    return {
+        pid: list(dict.fromkeys(deck.name for deck in decks))
+        for pid, decks in _lineup_refs_by_page().items()
+    }
+
+
+def _lineup_refs_by_page() -> dict[str, list[Deck]]:
+    """Retain each lineup's ID for links, even when two lineups share a name."""
     deck_store = current_app.config.get("DECK_STORE")
     if deck_store is None:
         return {}
@@ -1303,16 +1332,14 @@ def _lineups_by_page() -> dict[str, list[str]]:
     except Exception:
         current_app.logger.exception("deck store: listing lineups for the archive guard failed")
         return {}
-    out: dict[str, list[str]] = {}
+    out: dict[str, list[Deck]] = {}
     for deck in decks:
         referenced = list(deck.page_ids)
         fallback = getattr(deck, "advance_fallback_page_id", None)
         if fallback:
             referenced.append(fallback)
         for pid in dict.fromkeys(referenced):
-            names = out.setdefault(pid, [])
-            if deck.name not in names:
-                names.append(deck.name)
+            out.setdefault(pid, []).append(deck)
     return out
 
 
@@ -1377,6 +1404,55 @@ def _display_shots(
         device.id, (clamp_screenshot_dim(panel.w), clamp_screenshot_dim(panel.h)), mine
     )
     return {pid: {"url": url, "w": panel.w, "h": panel.h} for pid, (url, _digest) in thumbs.items()}
+
+
+@bp.get("/library/")
+def library() -> str:
+    """One entry per active dashboard, regardless of how many panels share it."""
+    from app import dashboard_wake, wake_interval_migration
+    from app.composer import page_preview_token, preview_dims
+    from app.deck_routes import _panel_states
+
+    devices = _devices()
+    settings = _settings_store()
+    instances = [d for d in devices.all() if d.kind_of is not None] if devices else []
+    states = _panel_states(instances)
+    shown: dict[str, list[str]] = {}
+    for device in instances:
+        state = states.get(device.id, {})
+        if state.get("page_id"):
+            shown.setdefault(state["page_id"], []).append(device.display_name)
+    all_pages = _store().list()
+    labels = {w.id: widget_display_name(w.name, w.id) for w in _plugins().widgets()}
+    rows = []
+    active = _flat_pages_for_index([p for p in all_pages if not p.archived])
+    for page in active:
+        dims = preview_dims(page, devices, settings)
+        widgets = (
+            [el.widget for el in page.canvas.els if el.kind == "widget"]
+            if page.layout_kind == "canvas" and page.canvas
+            else [cell.plugin for cell in page.cells]
+        )
+        rows.append(
+            {
+                "page": page,
+                "widgets": [labels.get(w, w) for w in dict.fromkeys(widgets) if w],
+                "dims": dims,
+                "preview": url_for(
+                    "composer.compose_preview", page_id=page.id, v=page_preview_token(page, dims)
+                ),
+                "targets": [d.display_name for d in instances if d.id in page.device_ids],
+            }
+        )
+    return render_template(
+        "dashboard_library.html",
+        dashboards=rows,
+        wake_interval_notice=wake_interval_migration.notice(current_app),
+        page_displays=dashboard_wake.bound_displays(active, devices),
+        shown=shown,
+        lineups=_lineup_refs_by_page(),
+        archived=len(all_pages) - len(rows),
+    )
 
 
 @bp.get("")
@@ -1599,13 +1675,26 @@ def create() -> Response:
         device = registry.get(form.get("native_device") or "") if registry is not None else None
         if native_routes.is_on() and device is not None and native_routes.can_draw(device):
             panel_id = native_routes.add_panel(device, form.get("name"))
+            if form.get("return_to") == "controls":
+                return redirect(
+                    url_for(
+                        "native_admin.editor",
+                        device_id=device.id,
+                        panel=panel_id,
+                        return_to="controls",
+                        filtered=form.get("filtered"),
+                    )
+                )
             return redirect(url_for("native_admin.editor", device_id=device.id, panel=panel_id))
         flash("Pick a screen that can draw a control panel.", "error")
+        if form.get("return_to") == "controls" and native_routes.is_on():
+            return redirect(url_for("native_admin.library"))
         return redirect(url_for("pages.index", create=1))
     name = (form.get("name") or "").strip() or "Untitled dashboard"
     # Chosen on the create form when the install has no panel yet: the size to
     # design at until the dashboard is bound to a device.
     design = parse_design_size(form.get("design_size"))
+    style = form.get("style") or "bento"
 
     taken = {p.id for p in _store().list()}
     page_id = _random_page_id(taken)
@@ -1625,10 +1714,12 @@ def create() -> Response:
             name=name,
             layout_kind="canvas",
             theme=(form.get("theme") or "light"),
-            style=(form.get("style") or "standard"),
+            style=style,
             font=(form.get("font") or None),
             custom_css=(form.get("custom_css") or ""),
-            canvas=CanvasLayout(w=design[0], h=design[1]) if design else CanvasLayout(),
+            canvas=CanvasLayout(w=design[0], h=design[1], style=style)
+            if design
+            else CanvasLayout(style=style),
         )
         _store().save(page)
         return redirect(url_for("panels.editor", canvas_id=page.id))
@@ -1658,7 +1749,7 @@ def create() -> Response:
             cells=initial_cells,
             font=(form.get("font") or None),
             theme=(form.get("theme") or "light"),
-            style=(form.get("style") or "standard"),
+            style=style,
             gap=_coerce_int(form.get("gap"), 0, lo=0),
             corner_radius=_coerce_int(form.get("corner_radius"), 0, lo=0),
             bleed_color=(form.get("bleed_color") or ""),
@@ -1858,7 +1949,7 @@ def update(page_id: str) -> Response:
     if "theme" in form:
         updates["theme"] = form.get("theme") or "light"
     if "style" in form:
-        updates["style"] = form.get("style") or "standard"
+        updates["style"] = form.get("style") or page.style
     if "font" in form:
         updates["font"] = form.get("font") or None
     if "refresh_minutes" in form:
@@ -2091,7 +2182,7 @@ def dismiss_wake_interval_notice() -> Response:
     from app import wake_interval_migration
 
     wake_interval_migration.dismiss_notice(current_app)
-    return redirect(url_for("pages.index"))
+    return redirect(url_for("pages.library" if request.form.get("library") else "pages.index"))
 
 
 @bp.post("/<page_id>/archive")
@@ -2751,6 +2842,31 @@ _CELL_CONTENT_FIELDS: Final = (
     "update_on_change",
     "update_schedule",
 )
+
+
+@bp.post("/<page_id>/cells/<cell_id>/copy")
+def copy_cell(page_id: str, cell_id: str) -> Response:
+    """Copy saved widget settings within this dashboard, preserving the empty slot."""
+    page = _store().get(page_id)
+    if page is None:
+        abort(404)
+    body = request.get_json(silent=True)
+    source_id = body.get("source") if isinstance(body, dict) else None
+    source = next((c for c in page.cells if c.id == source_id), None)
+    target = next((c for c in page.cells if c.id == cell_id), None)
+    if source is None or target is None:
+        return _flash_save(False, "No such cell.")
+    if page.status_bar_cell_id in (source.id, target.id):
+        return _flash_save(False, "The status bar can't be copied or replaced.")
+    if not source.plugin or target.plugin:
+        return _flash_save(False, "Choose a widget and an empty destination cell.")
+
+    content = {field: deepcopy(getattr(source, field)) for field in _CELL_CONTENT_FIELDS}
+    copied = target.model_copy(update=content)
+    cells = [copied if c.id == cell_id else c for c in page.cells]
+    _store().save(page.model_copy(update={"cells": cells}))
+    current_app.config.get("PREVIEW_CACHE", {}).pop(page_id, None)
+    return _flash_save(True, "Widget copied.")
 
 
 @bp.post("/<page_id>/cells/<cell_id>/swap")

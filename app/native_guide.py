@@ -47,8 +47,10 @@ PARTS (lay these out yourself inside a card, a row or a col: any layout is a sce
                         anything else is written as is (no [ ] escapes), but a letter is read as a token even in a word
                         ("Due" would turn its D into the day): put words in "prefix" or a text of their own.
          "prefix" goes before the minutes or the time, never before "Now" or "just now". They take
-         "$" paths in an each ("until": "$.estimated"). Each is written again when its value changes and
-         as each minute turns, lit and paper (paper prints only when the text changed). Bind the raw
+         "$" paths in an each ("until": "$.estimated"). Each is written again when its value changes and,
+         while awake, as each minute turns, lit and paper (paper prints only when the text changed). They
+         do not wake a sleeping paper screen: it redraws them at its next "wake_every" or on a tap (set
+         "wake_every": 60 to count down each minute while asleep, at the cost of battery). Bind the raw
          time (ISO with a zone, or epoch), not one a "convert" made into "H:mm".
   icon   icon, size, muted
   key    icon, size, action; with bind + icon_on it shows icon_on while the value is on or "playing"
@@ -69,6 +71,14 @@ PARTS (lay these out yourself inside a card, a row or a col: any layout is a sce
                     "pos_at": {"ha": "media_player.x", "attribute": "media_position_updated_at"},
                     "playing": {"ha": "media_player.x", "on_state": "playing"}}
            {"type": "bar", "bind": "pos", "of": "length", "since": "pos_at", "running": "playing"}
+         "times": true on such a bar writes elapsed / total under it: leave an 8 px gap and one
+         caption line of room in its parent.
+         On a level bar (no "of") with an action, on a renderer newer than dec5edd:
+         "preview": true makes numeric text bound to the same key follow the finger on a lit
+         screen; the action is still sent once, on release. "power_key": "<value key>" names a
+         separate switch: while it is off the bar rests at min and keeps its level for when the
+         switch comes back on.
+           {"type": "bar", "bind": "speed", "action": "speed.set", "preview": true, "power_key": "fan"}
   space  takes the room that is left
 
 FREE DRAWING (a fully custom interface: a cassette player, a hi-fi, a console; nothing built in shows)
@@ -263,6 +273,11 @@ MOVING ICONS (lit screens; paper stands still)
   These are small: a pulse on a small icon is easy to miss. Check them with
   render_native_preview(frames=...), which outlines what moved.
   The period is at least 100 ms.
+  A spin can turn faster as a level rises (renderer newer than dec5edd): "speed_key" names a
+  percentage (0 to 100) and "period_at_100" the period at 100; the period runs evenly from
+  "period" at 0 to "period_at_100" at 100. "bind" still starts and stops it.
+    {"type": "icon", "icon": "fan", "motion": {"kind": "spin", "bind": "fan",
+     "speed_key": "speed", "period": 3000, "period_at_100": 600}}
   "blink" on any node flashes it: {"period": 1000, "on": period/2, "delay": 0, "low": 0,
   "smooth": false, "bind": key?}: shown for "on" ms of every "period" (at least 40), at "low"
   percent opacity the rest; "smooth": true breathes down and up instead; "delay" (first start
@@ -496,7 +511,13 @@ A HOLD
            sources {"ha": "light.x", "attribute": "hs_color"}
            actions {"ha": "light.turn_on", "entity_id": "light.x", "value_key": "hs_color"}
          "kind": "warmth" + min, max (kelvin) runs warm to cool and sends a number, for
-         value_key "color_temp_kelvin". On PAPER use segments with named options instead:
+         value_key "color_temp_kelvin".
+         "kind": "wheel" (renderer newer than dec5edd) is a round colour wheel in a w x h box:
+         hue around it, saturation from the white middle (0) to the rim (100); it reads and sends
+         [hue, saturation] like the strip. Leave room around it for the knob (size + 12 px). It
+         keeps up to 144 KiB while its page is built: use the strip on a board short of memory.
+           {"type": "hue", "kind": "wheel", "w": 220, "h": 220, "size": 14, "bind": "colour", "action": "colour.set"}
+         On PAPER the hues are greys: use segments with named options instead:
            {"type": "segments", "action": "...", "options": [{"label": "Red", "value": [0, 100]}, ...]}
   HOLD PAGES, WORKED OUT FOR YOU: put "touches": "auto" on the document, and give a tile "id"
   and "entity": "<entity_id>". On save the server gives each such tile "hold": {"opens": "<id>_more"}

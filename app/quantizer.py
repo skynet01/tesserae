@@ -536,7 +536,8 @@ def _lab_to_srgb(lab_arr: np.ndarray) -> np.ndarray:
     delta = 6.0 / 29.0
 
     def _finv(t: np.ndarray) -> np.ndarray:
-        return np.where(t > delta, t**3, 3 * delta**2 * (t - 4.0 / 29.0))
+        out: np.ndarray = np.where(t > delta, t**3, 3 * delta**2 * (t - 4.0 / 29.0))
+        return out
 
     ref = np.array([0.95047, 1.00000, 1.08883], dtype=np.float32)
     xyz = np.stack([_finv(fx) * ref[0], _finv(fy) * ref[1], _finv(fz) * ref[2]], axis=-1)
@@ -553,7 +554,8 @@ def _lab_to_srgb(lab_arr: np.ndarray) -> np.ndarray:
     srgb = np.where(
         lin <= 0.0031308, lin * 12.92, 1.055 * np.clip(lin, 1e-8, None) ** (1.0 / 2.4) - 0.055
     )
-    return np.clip(srgb * 255.0, 0.0, 255.0).astype(np.uint8)
+    rgb: np.ndarray = np.clip(srgb * 255.0, 0.0, 255.0).astype(np.uint8)
+    return rgb
 
 
 def _compress_lab_range(img: Image.Image, min_pct: int, max_pct: int) -> Image.Image:
@@ -1089,7 +1091,62 @@ _CIRCUITPYTHON_MONO_PALETTE: tuple[tuple[int, int, int], ...] = (
 _CIRCUITPYTHON_DEFAULTS: dict[str, object] = {
     "dither": "floyd-steinberg",
     "contrast": 1.0,
+    "saturation": 1.0,
 }
+
+
+def _circuitpython_tone(
+    img: Image.Image,
+    settings: dict[str, object],
+    palette: tuple[tuple[int, int, int], ...] | None,
+) -> Image.Image:
+    """Pre-dither tone for the CircuitPython path, in the ``.bin`` packers'
+    order: exposure -> S-curve (both from the palette profile's
+    ``_profile_tone``) -> saturation -> contrast (both renderer settings).
+
+    Every step is a no-op at its default and skips the conversion
+    entirely, so a device that has never moved a slider keeps a
+    byte-identical file.
+
+    Contrast runs on the RGB image, as it does in ``pack_to_panel_bin``,
+    except on an achromatic palette (mono, ``gray_4``): those keep the
+    luminance-only path they have always had, so their output does not
+    change. Before this, the luminance path ran for every gamut, so a
+    colour panel with contrast away from 1.0 was dithered from a greyscale
+    image.
+    """
+    tone = settings.get("_profile_tone") or {}
+    if not isinstance(tone, dict):
+        tone = {}
+
+    def _tone_int(key: str) -> int:
+        try:
+            return max(-100, min(100, int(tone.get(key, 0) or 0)))
+        except (TypeError, ValueError):
+            return 0
+
+    exposure = _tone_int("exposure")
+    if exposure:
+        img = _apply_exposure(img.convert("RGB"), exposure)
+    s_curve = _tone_int("s_curve")
+    if s_curve:
+        img = _apply_s_curve(img.convert("RGB"), s_curve)
+
+    saturation = float(settings.get("saturation", _CIRCUITPYTHON_DEFAULTS["saturation"]))  # type: ignore[arg-type]
+    if abs(saturation - 1.0) > 1e-6:
+        img = ImageEnhance.Color(img.convert("RGB")).enhance(saturation)
+
+    contrast = float(settings.get("contrast", _CIRCUITPYTHON_DEFAULTS["contrast"]))  # type: ignore[arg-type]
+    if abs(contrast - 1.0) > 1e-6:
+        # Pre-dither contrast push: forces more pixels toward definite
+        # dark or light before the dither, which reads better on
+        # text-heavy dashboards.
+        achromatic = palette is not None and all(r == g == b for r, g, b in palette)
+        if achromatic:
+            img = ImageEnhance.Contrast(img.convert("L")).enhance(contrast).convert("RGB")
+        else:
+            img = ImageEnhance.Contrast(img.convert("RGB")).enhance(contrast)
+    return img
 
 
 def palette_for_circuitpython_gamut(
@@ -1143,7 +1200,7 @@ def circuitpython_indexed_image(
     settings: dict[str, object] | None = None,
     native_size: tuple[int, int] | None = None,
 ) -> Image.Image:
-    """Fit, contrast-adjust, and quantise a composition PNG for a
+    """Fit, tone-adjust, and quantise a composition PNG for a
     CircuitPython client, returning the ready-to-save Pillow image.
 
     The result is palette-mode (``"P"``) for every quantised gamut, so a
@@ -1171,12 +1228,17 @@ def circuitpython_indexed_image(
     that has never touched the Calibration tab's edge block gets a
     byte-identical file to before.
 
-    The rest of a palette profile is still not applied here: the palette
-    stays the gamut's nominal one and the tone / dither knobs are ignored,
-    both because the wire palette is a per-gamut contract with the client
-    and because changing it would repaint every existing CircuitPython
-    panel. Wiring those is the follow-up the module docstring has always
-    promised, and wants to be opt-in per device when it lands.
+    Tone is honoured too (:func:`_circuitpython_tone`), in the ``.bin``
+    packers' order: the profile's exposure and S-curve, then the
+    ``saturation`` and ``contrast`` renderer settings. It runs before the
+    ``rgb24`` / ``rgb16`` passthrough, so a panel that dithers for itself
+    gets it as well. Every step is a no-op at its default, which is what
+    keeps it opt-in per device.
+
+    The profile's measured palette and dither extras are still not applied:
+    the palette stays the gamut's nominal one, because the wire palette is
+    a per-gamut contract with the client and changing it would repaint
+    every existing CircuitPython panel.
     """
     settings = settings or {}
     img: Image.Image = Image.open(io.BytesIO(png_bytes))
@@ -1257,14 +1319,8 @@ def circuitpython_indexed_image(
         # noisy tail along each antialiased letterform.
         img = _apply_smoothing(img.convert("RGB"), smoothing)
 
-    contrast = float(settings.get("contrast", _CIRCUITPYTHON_DEFAULTS["contrast"]))  # type: ignore[arg-type]
-    if abs(contrast - 1.0) > 1e-6:
-        # Pre-dither contrast push: bumping contrast forces more pixels to
-        # definite black or definite white before the dither pass, which
-        # tends to read better on text-heavy dashboards.
-        img = ImageEnhance.Contrast(img.convert("L")).enhance(contrast).convert("RGB")
-
     palette = palette_for_circuitpython_gamut(gamut)
+    img = _circuitpython_tone(img, settings, palette)
     if palette is None:
         # rgb24 / rgb16: full-colour passthrough, no quantise or dither.
         return img.convert("RGB")
@@ -1311,6 +1367,78 @@ def circuitpython_indexed_image(
         # saved file would carry the wrong colour table.
         quantised.frombytes(merged)
     return quantised
+
+
+def toned_for_gamut_to_png(
+    src: bytes | Image.Image,
+    *,
+    gamut: str,
+    dither: DitherMode = "floyd-steinberg",
+    settings: dict[str, object] | None = None,
+    flat_mask: Image.Image | None = None,
+) -> bytes:
+    """:func:`quantize_for_gamut_to_png` with the pre-dither steps a
+    renderer applies, for a sender that reduces a frame itself (an
+    OpenDisplay tag whose colour Tesserae converts, #782).
+
+    ``settings`` carries the keys the PNG renderers read, with the same
+    meaning and in the ``.bin`` packers' order: ``_profile_edges``
+    (``smoothing_radius`` first, then ``preserve_line_art`` and
+    ``protect_native_colours`` as a nearest-colour overlay after the
+    dither), ``_profile_tone`` (``exposure``, ``s_curve``), then
+    ``saturation`` and ``contrast``. ``flat_mask`` is the per-cell Flat map
+    (an "L" image at the frame's size, already turned and inset like the
+    frame): where it is set the pixel takes its nearest ink, with no dither.
+
+    Every step is skipped at its default, so with no settings and no mask
+    the bytes are exactly :func:`quantize_for_gamut_to_png`'s. The palette
+    is the gamut's nominal one: a profile's measured colours are not used,
+    because the receiver maps each pixel to an ink by its nominal colour.
+    ``kaleido3`` has no ink palette and is passed straight through.
+    """
+    g = canonicalise_gamut(gamut)
+    if g == "kaleido3":
+        return quantize_kaleido3_to_png(src, dither=dither)
+    settings = settings or {}
+    palette = palette_for_gamut(g)
+    img: Image.Image = src if isinstance(src, Image.Image) else Image.open(io.BytesIO(src))
+
+    edges = settings.get("_profile_edges") or {}
+    if not isinstance(edges, dict):
+        edges = {}
+
+    def _edge_int(key: str, lo: int, hi: int) -> int:
+        try:
+            return max(lo, min(hi, int(edges.get(key, 0) or 0)))
+        except (TypeError, ValueError):
+            return 0
+
+    smoothing = _edge_int("smoothing_radius", 0, 3)
+    if smoothing:
+        img = _apply_smoothing(img.convert("RGB"), smoothing)
+    img = _circuitpython_tone(img, settings, palette)
+    out = quantize(img, dither=dither, palette=palette)
+
+    rgb = img.convert("RGB")
+    width, height = rgb.size
+    override = np.zeros(width * height, dtype=bool)
+    if flat_mask is not None:
+        override |= _as_pixel_mask(flat_mask, width, height)
+    if edges.get("preserve_line_art"):
+        override |= _line_art_mask(rgb)
+    tolerance = _edge_int("protect_native_colours", 0, MAX_NATIVE_TOLERANCE)
+    if tolerance > 0:
+        override |= _native_colour_mask(rgb, palette, tolerance)
+    if override.any() and dither != "none":
+        # The same overlay the packers use: the nearest-ink quantise of the
+        # frame the dither saw, laid over the pixels a mask holds.
+        nearest = quantize(rgb, dither="none", palette=palette)
+        hold = Image.fromarray(override.reshape((height, width)).astype(np.uint8) * 255)
+        out = Image.composite(nearest, out, hold)
+
+    buf = io.BytesIO()
+    out.save(buf, format="PNG", optimize=True)
+    return buf.getvalue()
 
 
 # --- numpy-backed dither for the panel-bin packer ---------------------

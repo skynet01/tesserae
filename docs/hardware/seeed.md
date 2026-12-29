@@ -26,11 +26,18 @@ which you can flash from Chrome or Edge at
 The [reTerminal Sticky](https://www.seeedstudio.com/reTerminal-Sticky-p-6861.html)
 (480×800 portrait, 4-level grey, touch) uses the same firmware as kind `seeed_reterminal_sticky`.
 
+With compatible Sticky firmware, the device settings offer three options.
+
+- For touch after a button press, enable **Touch input**, choose **Button only (touch while awake)** and set a nonzero button wake window. The touch controller sleeps between wakes.
+- If the SD slot is empty, enable **Skip SD card** to avoid probing it on each wake. Turn this off and let the panel check in and sleep before using a card again.
+- With Home Assistant MQTT discovery active, enable **Home Assistant buzzer alerts** and press **Play alert** in Home Assistant for a short double beep. The Sticky must check in over REST within 30 seconds. The alert cannot wake it. Quiet hours and zero volume silence it. **Beep on interaction** is independent.
+
 Supported [Seeed XIAO ePaper](https://www.seeedstudio.com/category/Boards/XIAO-Series.html) devices:
 
 | Model | Panel | Colour | Resolution |
 |---|---|---|---|
 | [XIAO ePaper EE02](https://www.seeedstudio.com/XIAO-ePaper-DIY-Kit-EE02-for-13-3-Spectratm-6-E-Ink.html) | 13.3" | Spectra 6 (6-colour) | 1200×1600 |
+| [XIAO ePaper DIY Kit (EE02)](https://www.seeedstudio.com/XIAO-ePaper-DIY-Kit-7-09inch-Color-ePaper-Display-p-7074.html) (experimental) | 7.09" | Spectra 6 (6-colour) | 1200×1600 |
 | [XIAO ePaper EE03](https://www.seeedstudio.com/XIAO-ePaper-DIY-Kit-EE03-for-10-3-Monochrome-ePaper-Display.html) | 10.3" | Mono, 16-level grey | 1872×1404 |
 | [XIAO ePaper EE04](https://www.seeedstudio.com/XIAO-ePaper-Display-Board-EE04-p-6560.html) (7.5" mono or 7.3" Spectra 6) | 7.5" / 7.3" | Mono / Spectra 6 | 800×480 |
 | [XIAO ePaper EE05](https://wiki.seeedstudio.com/epaper_ee05/) + [2.13" quadruple-colour panel](https://www.seeedstudio.com/2-13-Quadruple-Color-ePaper-Display-with-122x250-Pixels-p-5779.html) | 2.13" | BWRY (4-colour) | 250×122 |

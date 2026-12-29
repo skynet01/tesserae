@@ -42,6 +42,7 @@ from app.button_actions import (
     resolve_page_ref,
 )
 from app.calibration import build_calibration_card, target_orientation
+from app.device_loader import BATTERY_STATUS_KEYS, marked_no_battery
 from app.panel import panel_overrides_from_form
 from app.push_delivery import flash_delivery
 from app.state.deleted_device_markers import DeletedDeviceMarkers
@@ -90,6 +91,7 @@ _DEVICE_PAGE_SECTIONS: frozenset[str] = frozenset(
         "button-map",
         "battery-history",
         "battery-offset",
+        "no-battery",
     }
 )
 
@@ -368,6 +370,30 @@ def _apply_rename(device: Any, new_name: str) -> None:
             current_app.logger.exception("HA discovery: refresh after rename failed")
 
 
+@bp.post("/settings/devices/<instance_id>/rename")
+def devices_rename(instance_id: str) -> FlaskResponse:
+    """List view sends only a name. Never pass an incomplete form to the config writer."""
+    device = devices().get(instance_id)
+    if device is None or device.kind_of is None:
+        abort(404)
+    name = request.form.get("device_name", "").strip()
+    if not name or len(name) > 64:
+        return jsonify(ok=False, message="Enter a display name between 1 and 64 characters.")
+    if name != device.name:
+        try:
+            _apply_rename(device, name)
+        except (OSError, json.JSONDecodeError):
+            current_app.logger.exception("Display rename failed")
+            return jsonify(ok=False, message="Could not save this display name. Try again.")
+    return jsonify(ok=True, name=device.display_name)
+
+
+def _pairing_return() -> Response:
+    if request.form.get("wizard") == "1":
+        return redirect(url_for("onboarding.step", step="device", _anchor="pair-device"))
+    return redirect(url_for("auth.settings_area", area="devices") + "#pair-device")
+
+
 @bp.post("/settings/devices/pair")
 def devices_pair_issue() -> Response:
     """Mint a fresh REST pairing code from the Pair card on the
@@ -378,7 +404,7 @@ def devices_pair_issue() -> Response:
     store = current_app.config.get("PAIRING_STORE")
     if store is None:
         flash("REST pairing is not configured on this install.", "error")
-        return redirect(url_for("auth.settings_area", area="devices"))
+        return _pairing_return()
     note = (request.form.get("note") or "").strip()[:64]
     record = store.issue(note=note)
     session["_rest_pairing_reveal"] = {
@@ -387,7 +413,7 @@ def devices_pair_issue() -> Response:
         "note": record.note,
     }
     flash("Pairing code issued. Paste it into the firmware's setup form.", "ok")
-    return redirect(url_for("auth.settings_area", area="devices") + "#pair-device")
+    return _pairing_return()
 
 
 @bp.post("/settings/devices/pair/<code>/revoke")
@@ -398,10 +424,10 @@ def devices_pair_revoke(code: str) -> Response:
     page so the workflow keeps moving."""
     store = current_app.config.get("PAIRING_STORE")
     if store is None:
-        return redirect(url_for("auth.settings_area", area="devices"))
+        return _pairing_return()
     if store.revoke(code):
         flash(f"Pairing code {code} revoked.", "ok")
-    return redirect(url_for("auth.settings_area", area="devices") + "#pair-device")
+    return _pairing_return()
 
 
 @bp.post("/settings/devices/<instance_id>/set-transport")
@@ -1453,6 +1479,27 @@ def devices_update_battery_offset(instance_id: str) -> Response:
     return _device_page_redirect(instance_id, anchor)
 
 
+def _forget_battery(instance_id: str) -> None:
+    """A display just marked "No battery (powered)": drop the history its
+    floating pin wrote and the reading the status cache still holds, so the
+    battery page and the device's own tiles stop showing it at once."""
+    history = current_app.config.get("BATTERY_HISTORY")
+    if history is not None:
+        try:
+            history.forget(instance_id)
+        except Exception:
+            current_app.logger.exception("no battery: forgetting history failed")
+    cache = current_app.config.get("DEVICE_STATUS")
+    if not isinstance(cache, dict):
+        return
+    entry = cache.get(instance_id)
+    if isinstance(entry, dict) and isinstance(entry.get("parsed"), dict):
+        parsed = dict(entry["parsed"])
+        for key in BATTERY_STATUS_KEYS:
+            parsed.pop(key, None)
+        cache[instance_id] = {**entry, "parsed": parsed}
+
+
 # -- combined save ------------------------------------------------------
 
 
@@ -1613,7 +1660,7 @@ def devices_update_combined(instance_id: str) -> Response:
             try:
                 tr.publish(
                     device.config_topic,
-                    json.dumps(values).encode("utf-8"),
+                    device_service.mqtt_config_payload(store, device, values),
                     qos=1,
                     retain=True,
                 )
@@ -1764,6 +1811,10 @@ def devices_update_combined(instance_id: str) -> Response:
         except ValueError:
             flash("Battery offsets must be whole numbers.", "error")
             return redirect_to
+        # "No battery (powered)" (#704) rides the same group. An unchecked
+        # switch posts nothing, so its marker says the switch was on the page.
+        no_battery = bool(form.get("no_battery")) if "no_battery__present" in form else None
+        was_marked = marked_no_battery(devices_registry.get(instance_id))
         bo_result = device_service.update_instance_battery_offset(
             devices=devices_registry,
             renderers=renderers(),
@@ -1771,12 +1822,15 @@ def devices_update_combined(instance_id: str) -> Response:
             instance_id=instance_id,
             mv=mv,
             pct=pct,
+            no_battery=no_battery,
         )
         if not bo_result.ok:
             flash(bo_result.error or "Couldn't save battery offset.", "error")
         else:
             ok_messages.append("battery offset saved")
             any_change = True
+            if no_battery and not was_marked:
+                _forget_battery(instance_id)
 
     # 6. Per-device button map (physical button wakes). The textarea
     # ships raw JSON; parse strictly and reject on any bad shape so an
@@ -2481,9 +2535,8 @@ def devices_send_test_pattern(instance_id: str) -> Response:
     Payload: ``pattern`` (one of :data:`test_patterns.PATTERN_IDS`) and
     an optional ``color_index`` for patterns that need one. The bytes
     go through the same push pipeline as ``push_image`` so the panel's
-    real renderer + transport handle framing; palette-locked pixels
-    make the dither step a no-op so what the user picked is what the
-    panel paints."""
+    real renderer and transport handle framing. Swatches and solid fills
+    use nominal ink slots. Other patterns exercise normal calibration."""
     ctx = _resolve_pattern_context(instance_id)
     if ctx is None:
         flash(f"Unknown device {instance_id!r}.", "error")
@@ -2500,6 +2553,7 @@ def devices_send_test_pattern(instance_id: str) -> Response:
             color_index = int(raw_color)
         except ValueError:
             color_index = 0
+    native_palette_test = pattern_id in test_patterns.NATIVE_PALETTE_PATTERNS
     custom_path = _custom_image_path_for(instance_id)
     try:
         pattern_bytes = test_patterns.build_pattern(
@@ -2507,7 +2561,7 @@ def devices_send_test_pattern(instance_id: str) -> Response:
             params["w"],
             params["h"],
             gamut=params["gamut"],
-            calibrated=params["calibrated"],
+            calibrated=False if native_palette_test else params["calibrated"],
             color_index=color_index,
             custom_image_path=str(custom_path) if custom_path.exists() else None,
         )
@@ -2517,6 +2571,7 @@ def devices_send_test_pattern(instance_id: str) -> Response:
     result = push_manager().push_image(
         pattern_bytes,
         source_label=f"test-pattern:{pattern_id}:{instance_id}",
+        native_palette_test=native_palette_test,
         device_id=instance_id,
     )
     if result.status == "sent":
@@ -2532,9 +2587,7 @@ def devices_send_test_pattern(instance_id: str) -> Response:
 
 @bp.get("/settings/devices/<instance_id>/test-pattern/preview.png")
 def devices_test_pattern_preview(instance_id: str) -> Response:
-    """Return the raw PNG the send button would push, so the tab can
-    show an inline preview before the user commits. Same generator, no
-    push side-effect. 404s when the device or panel is unknown."""
+    """Preview the pattern with the selected profile's estimates of the inks."""
     ctx = _resolve_pattern_context(instance_id)
     if ctx is None:
         return FlaskResponse("unknown device", status=404, mimetype="text/plain")

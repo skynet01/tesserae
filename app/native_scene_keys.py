@@ -58,6 +58,7 @@ ANY_NODE_KEYS: frozenset[str] = frozenset(
         "while",
         # the server's: "touches": "auto" reads a tile's entity (native_kit)
         "entity",
+        "related",  # additional read-only entities on the generated detail page
     }
 )
 
@@ -75,12 +76,15 @@ NODE_KEYS: dict[str, frozenset[str]] = {
             "max",
             "min",
             "of",
+            "power_key",
+            "preview",
             "running",
             "since",
             "size",
             "step",
-            "track",
             "thumb",
+            "times",
+            "track",
         }
     ),
     "box": frozenset(
@@ -340,7 +344,7 @@ NODE_KEYS: dict[str, frozenset[str]] = {
 # sets itself), by node type. "*" applies to every type.
 VALUE_KEY_FIELDS: dict[str, tuple[str, ...]] = {
     "*": ("bind", "caption_bind", "options_bind", "history", "history2", "when", "unless", "while"),
-    "bar": ("of", "since", "running"),
+    "bar": ("of", "since", "running", "power_key"),
     "climate": ("target",),
     "light": ("level",),
     "media": ("title", "artist", "art"),
@@ -400,5 +404,5 @@ DOCUMENT_KEYS: frozenset[str] = frozenset(
 
 # Keys of a page.
 PAGE_KEYS: frozenset[str] = frozenset(
-    {"id", "root", "title", "title_bind", "detail", "hidden", "pad", "background"}
+    {"id", "root", "title", "title_bind", "detail", "modal", "hidden", "pad", "background"}
 )

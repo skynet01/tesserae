@@ -86,14 +86,38 @@ Set it to **None** to move the tag onto Panel → Rotation, then send the orient
 
 ### Colour conversion and refresh
 
-Two settings under **Rendering** on the tag's page:
+Three settings under **Rendering** on the tag's page:
 
 - **Colour conversion** says who reduces the picture to the tag's colours.
   **Home Assistant**, the default, dithers a full-colour picture its own way.
   **Tesserae** reduces it to the tag's palette the way previews are drawn, and Home Assistant sends it unchanged, so the tag shows what the preview showed.
   Check **Panel → Colour palette** matches the tag before choosing Tesserae.
+- **Dither** applies when Colour conversion is Tesserae.
+  Floyd-Steinberg, the default, mixes dots of the tag's inks to stand for the shades in between, which suits photographs.
+  **None** gives each pixel its nearest ink, which keeps small text and line art crisp on a tag with few inks.
 - **Refresh** is **Full** or **Fast**.
   Fast flashes less on panels that support it and can leave faint ghosting.
+
+### Tone, when Tesserae converts the colour
+
+With Colour conversion set to **Tesserae**, the picture goes through the same steps before the dither that a display on any other connection gets.
+Each one does nothing until you move it, so a tag you have not touched is sent exactly the picture it was sent before.
+
+- **Contrast** and **Saturation** are under **Tone** on the tag's page.
+  1.0 leaves the picture alone.
+  More contrast pushes greys toward black or white, which firms up small text on a tag with few inks.
+  More saturation strengthens colour on a six-colour tag, where 1.3 to 1.6 is a typical start.
+- **Exposure**, **S-curve** and the edge settings (smoothing, **Preserve line-art edges**, **Protect the panel's own colours**) come from the palette profile on the tag's **Calibrate** page.
+  The bundled profiles leave all of them neutral; change one and the page saves a profile of your own.
+  A black and white tag has no palette profile, so it has Contrast, Dither and Flat cells only.
+- A dashboard cell set to **Flat** (Advanced, "Override dithering for this cell") is drawn in its nearest ink with no dither, as on other displays.
+
+After a change the picture is sent again at the tag's next update, without **Send again**.
+
+Not used for a tag: the profile's measured colours, and its diffusion strength, serpentine scan, LAB range and colour match.
+Home Assistant matches each pixel to an ink by its nominal colour, so the picture is reduced to the nominal palette.
+The Panel preview in the editor shows the reduction without these tone steps.
+None of this applies while Home Assistant converts the colour.
 
 ### Telemetry
 
@@ -178,6 +202,10 @@ The picture is sent in full colour unless **Colour conversion** is set to Tesser
 The add form's **Model** list fills in the size and palette for these.
 Sizes are as the tag reports them with its default rotation.
 
+Both OpenDisplay kits are made by Seeed and have been run with Tesserae through Home Assistant.
+Their links are affiliate links: buying through one pays a small commission to the project and gives a discount at checkout.
+The code **TESSERAE** gives a discount on them at seeedstudio.com.
+
 | Model | Size | Palette |
 | --- | --- | --- |
 | [OpenDisplay 4.26" Mono Kit](https://www.seeedstudio.com/OpenDisplay-4-26-Mono-Kit-p-7032.html?sensecap_affiliate=YcT0R1h&referring_service=link) (Seeed) | 800 × 480 | Black and white |
@@ -191,10 +219,6 @@ Sizes are as the tag reports them with its default rotation.
 | Waveshare PhotoPainter 7.3" | 800 × 480 | Six colours |
 
 Any other OpenDisplay tag works too: add it from Home Assistant, or type its size.
-
-Both OpenDisplay kits are made by Seeed and have been run with Tesserae through Home Assistant.
-Their links are affiliate links: buying through one pays a small commission to the project and gives a discount at checkout.
-The code **TESSERAE** gives a discount on them at seeedstudio.com.
 
 ## Which path?
 

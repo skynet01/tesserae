@@ -73,6 +73,18 @@ _DASHBOARD_SETTINGS = yaml.safe_load(
 ERRATA: tuple[Erratum, ...] = (
     Erratum(
         pointer="components/schemas/Capabilities/properties/features/items/enum",
+        values=("device_display_mode",),
+        since="vNext (unreleased)",
+        why="Paired clients can select frames or a saved native panel per display.",
+    ),
+    Erratum(
+        pointer="components/schemas/ErrorResponse/properties/error/properties/code/enum",
+        values=("native_unavailable",),
+        since="vNext (unreleased)",
+        why="Enabling a native panel requires compatible firmware and a saved panel.",
+    ),
+    Erratum(
+        pointer="components/schemas/Capabilities/properties/features/items/enum",
         values=("device_mode_observations", "device_status_observations"),
         since="vNext (unreleased)",
         why="Local-first upload of confirmed Bluetooth observations from any client, without changing delivery gates.",
@@ -128,11 +140,43 @@ _DEVICE_LOOKUP = yaml.safe_load(
     Path(__file__).with_name("device_lookup.openapi.yaml").read_text(encoding="utf-8")
 )
 
+_DISPLAY_MODE = yaml.safe_load(
+    Path(__file__).with_name("display_mode.openapi.yaml").read_text(encoding="utf-8")
+)
+
 _DEVICE_MODE = yaml.safe_load(
     Path(__file__).with_name("device_mode.openapi.yaml").read_text(encoding="utf-8")
 )
 
+_NATIVE_PREVIEW = yaml.safe_load(
+    Path(__file__).with_name("native_preview.openapi.yaml").read_text(encoding="utf-8")
+)
+
 SCHEMA_ERRATA: tuple[SchemaErratum, ...] = (
+    SchemaErratum(
+        pointer="paths",
+        patch=_DISPLAY_MODE["paths"],
+        since="vNext (unreleased)",
+        why="Read or change how a paired display presents its content.",
+    ),
+    SchemaErratum(
+        pointer="components/schemas",
+        patch=_DISPLAY_MODE["schemas"],
+        since="vNext (unreleased)",
+        why="Expose the saved display mode and why native might be unavailable.",
+    ),
+    SchemaErratum(
+        pointer="paths",
+        patch=_NATIVE_PREVIEW["paths"],
+        since="vNext (unreleased)",
+        why="Let paired clients request a PNG of the active native panel by revision.",
+    ),
+    SchemaErratum(
+        pointer="components/schemas/Device/properties",
+        patch=_NATIVE_PREVIEW["device_fields"],
+        since="vNext (unreleased)",
+        why="Advertise a native panel preview independently of previously served frames.",
+    ),
     SchemaErratum(
         pointer="paths",
         patch=_DEVICE_MODE["paths"],

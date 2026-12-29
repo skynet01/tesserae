@@ -85,7 +85,9 @@
     if (html != null) n.innerHTML = html;
     return n;
   }
+  var snapEnabled = true;
   function snap(v) {
+    if (!snapEnabled) return Math.round(v);
     return Math.round(v / GRID) * GRID;
   }
   function clamp(v, lo, hi) {
@@ -302,8 +304,14 @@
   function updateUndoButtons() {
     var u = $("panels-undo"),
       r = $("panels-redo");
-    if (u) u.classList.toggle("is-disabled", !S.past.length);
-    if (r) r.classList.toggle("is-disabled", !S.future.length);
+    if (u) {
+      u.disabled = !S.past.length;
+      u.classList.toggle("is-disabled", u.disabled);
+    }
+    if (r) {
+      r.disabled = !S.future.length;
+      r.classList.toggle("is-disabled", r.disabled);
+    }
   }
 
   // ---- element factory --------------------------------------------------
@@ -410,6 +418,20 @@
     var pages = S.cfg.pagesUrl || "";
     return { pagesUrl: pages, haActionsUrl: pages.replace(/pages\.json$/, "ha-actions.json") };
   }
+  // The action "Make this a slider" starts with, for a slider bound to a bare
+  // light on a 0 to 100 range: set its brightness to the stroke's value. Null
+  // for anything else, which starts with no action as before (#781).
+  function lightSlideAction(e) {
+    var m = /^ha:(light\.[a-z0-9_]+)$/.exec(e.value_key || "");
+    if (e.kind !== "slider" || !m) return null;
+    if (Number(e.value_min) !== 0 || Number(e.value_max) !== 100) return null;
+    return {
+      action: "ha",
+      domain: "light",
+      service: "turn_on",
+      data: { brightness_pct: "{value}", entity_id: m[1] },
+    };
+  }
   // The per-element Interaction section: On tap + per-direction swipe +
   // slider, rendered by the shared TouchInteraction module (the same picker
   // the grid editor uses) so the two editors can't drift. The module owns the
@@ -438,6 +460,9 @@
         pagesUrl: tiUrls().pagesUrl,
         haActionsUrl: tiUrls().haActionsUrl,
         defaultAxis: e.w >= e.h ? "x" : "y",
+        defaultSlideAction: function () {
+          return lightSlideAction(e);
+        },
         onChange: function (v) {
           pushHistory();
           e.on_tap = v.on_tap;
@@ -526,6 +551,16 @@
         "A bound button is drawn filled while the entity is on. Tap still fires the action.";
       hint.style.cssText = "font-size:11px;color:var(--t-muted, #6b6b6b);margin:-2px 0 6px 100px";
       mount.appendChild(hint);
+    }
+    if (e.kind === "slider") {
+      var shint = el("div");
+      shint.textContent =
+        "ha:light.desk reads the light's brightness, scaled to Min and Max (Min while it is off). " +
+        "A fan reads its percentage, a cover its position and a media player its volume the " +
+        "same way. For anything else, name the number to read: " +
+        "ha:climate.den:attributes.temperature.";
+      shint.style.cssText = "font-size:11px;color:var(--t-muted, #6b6b6b);margin:-2px 0 6px 100px";
+      mount.appendChild(shint);
     }
     if (e.kind === "slider" || e.kind === "stepper") {
       row(
@@ -748,6 +783,7 @@
         w: e.w,
         h: e.h,
         size: resolveSize(e.w, e.h),
+        style: S.doc.style || "bento",
         plugin: e.widget,
         plugin_id: e.widget,
         options: e.options || {},
@@ -1397,6 +1433,7 @@
     return best;
   }
   function computeSnap(e, nx, ny, skip) {
+    if (!snapEnabled) return { x: snap(nx), y: snap(ny), gx: null, gy: null };
     var xt = [0, S.doc.w / 2, S.doc.w];
     var yt = [0, S.doc.h / 2, S.doc.h];
     S.doc.els.forEach(function (o) {
@@ -2001,7 +2038,7 @@
   function applyAppearance() {
     if (!artboard || !S.doc) return;
     artboard.setAttribute("data-theme", S.doc.theme || "light");
-    artboard.setAttribute("data-style", S.doc.style || "standard");
+    artboard.setAttribute("data-style", S.doc.style || "bento");
     var fam = fontFamily(S.doc.font);
     artboard.style.setProperty("--font-family", fam);
     artboard.style.fontFamily = fam;
@@ -3559,6 +3596,12 @@
       mount.appendChild(lrow);
     }
     if (e.kind === "button") {
+      mount.appendChild(decoSlider(e, "Label px", "size", 0, 200));
+      var labelHint = el("div", "muted");
+      labelHint.style.cssText = "font-size:11px;margin:0 0 8px";
+      labelHint.textContent =
+        "0 uses the default. A custom size draws the button on the server. State changes appear on refresh.";
+      mount.appendChild(labelHint);
       var irow = el("div", "prow");
       irow.innerHTML = '<span class="plab">Icon</span>';
       var ibtn = el(
@@ -4629,6 +4672,13 @@
   }
 
   function initLiveSync() {
+    // Tess may finish a write between the initial GET and the stream opening.
+    document.addEventListener("tess:refresh", function () {
+      onExternalChange();
+    });
+    document.addEventListener("tess:leave", function (event) {
+      if (S.dirty || S.saving) event.preventDefault();
+    });
     if (!S.cfg.streamUrl || typeof EventSource === "undefined") return;
     var es;
     try {
@@ -4702,6 +4752,7 @@
   }
   function offerFollow(pageId, pageName) {
     if (!pageId || !canvasHref(pageId)) return;
+    if (document.querySelector("#ada[data-working], #ada-surface[open]")) return;
     var auto = followEnabled() && !S.dirty;
     var name = pageName || "another dashboard";
     var b = $("panels-agent-move");
@@ -4738,7 +4789,7 @@
         clearInterval(S.followT);
         S.followT = null;
         // A local edit that raced in cancels the jump.
-        if (S.dirty) {
+        if (S.dirty || document.querySelector("#ada[data-working], #ada-surface[open]")) {
           draw();
           return;
         }
@@ -5294,6 +5345,12 @@
     return b;
   }
 
+  function navigateCanvas(href) {
+    if (window.frameElement && window.frameElement.id === "ada-canvas") {
+      document.dispatchEvent(new CustomEvent("tess:switch", { detail: href }));
+    } else location.href = href;
+  }
+
   function loadCanvasList(list) {
     fetch(S.cfg.compBase + "/canvases.json")
       .then(function (r) {
@@ -5322,7 +5379,7 @@
           open.querySelector(".cm-name").textContent = c.name;
           open.addEventListener("click", function () {
             if (c.id === S.cfg.canvasId) closeCanvasMenu();
-            else location.href = editorUrl(c.id);
+            else navigateCanvas(editorUrl(c.id));
           });
           var acts = el("div", "cm-acts");
           acts.appendChild(
@@ -5353,7 +5410,7 @@
   function createCanvas() {
     fetch(S.cfg.compBase + "/new", { method: "POST" })
       .then(function (r) {
-        location.href = r.url;
+        navigateCanvas(r.url);
       })
       .catch(function () {});
   }
@@ -5384,7 +5441,7 @@
         return r.json();
       })
       .then(function (p) {
-        if (p && p.id) location.href = editorUrl(p.id);
+        if (p && p.id) navigateCanvas(editorUrl(p.id));
       });
   }
 
@@ -5392,7 +5449,9 @@
     if (!window.confirm('Delete "' + c.name + '"? This cannot be undone.')) return;
     function done() {
       if (c.id === S.cfg.canvasId) {
-        location.href = S.cfg.compBase + "/";
+        if (window.frameElement && window.frameElement.id === "ada-canvas") {
+          window.parent.location.assign(S.cfg.compBase + "/");
+        } else location.href = S.cfg.compBase + "/";
         return;
       }
       var m = document.querySelector(".canvas-menu");
@@ -6154,6 +6213,13 @@
     if (fmtBtn) fmtBtn.addEventListener("click", formatCode);
 
     artboard.addEventListener("pointerdown", onArtboardDown);
+    var magnet = $("panels-snap");
+    if (magnet)
+      magnet.addEventListener("click", function () {
+        snapEnabled = !snapEnabled;
+        magnet.classList.toggle("on", snapEnabled);
+        magnet.setAttribute("aria-pressed", String(snapEnabled));
+      });
     var undoBtn = $("panels-undo"),
       redoBtn = $("panels-redo");
     if (undoBtn) undoBtn.addEventListener("click", undo);
@@ -6195,10 +6261,21 @@
     initDevices();
 
     document.addEventListener("keydown", function (ev) {
+      if (ev.target.closest && ev.target.closest("#ada, #ada-surface")) return;
       var t = document.activeElement;
       var typing =
         t && (t.tagName === "INPUT" || t.tagName === "SELECT" || t.tagName === "TEXTAREA");
       var mod = ev.metaKey || ev.ctrlKey;
+      // Let native buttons handle activation. The custom title, send and
+      // save controls need keyboard clicks before the canvas consumes Space.
+      if (!mod && t && (ev.key === "Enter" || ev.key === " ")) {
+        if (t.matches("button, a[href], #panels-devices-btn")) return;
+        if (t.matches("#panels-title, #panels-send, #panels-save-btn")) {
+          ev.preventDefault();
+          if (!ev.repeat) t.click();
+          return;
+        }
+      }
       if (ev.code === "Space" && !typing && !mod) {
         if (!S.spaceDown) {
           S.spaceDown = true;
@@ -6318,10 +6395,14 @@
         if (widget && widget.kind === "widget") select(requested);
         initLiveSync();
         initAgentRail();
+        root.dataset.ready = "true";
+        document.dispatchEvent(new Event("panels:ready"));
       })
       .catch(function () {
         var s = $("panels-status");
         if (s) s.textContent = "load failed";
+        root.dataset.ready = "false";
+        document.dispatchEvent(new Event("panels:ready"));
       });
   }
 
