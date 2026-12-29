@@ -1,4 +1,8 @@
-"""Which dashboards of a priority lineup can ever show.
+"""Which dashboards of a lineup can ever show.
+
+A lineup that shows its dashboards in turn starts over with the first each
+day, so those whose turn comes after its window ends never show
+(:func:`out_of_time`; mirrored by ``outOfTime`` in static/lineups_render.js).
 
 A priority lineup ("shows the first one whose conditions pass") walks its
 dashboards in order and sends the first whose conditions pass
@@ -80,3 +84,16 @@ def blockers(always: Sequence[bool]) -> list[int]:
     ``always_passes`` per dashboard, in order."""
     first = next((i for i, a in enumerate(always) if a), -1)
     return [first if first >= 0 and i > first else -1 for i in range(len(always))]
+
+
+def out_of_time(minutes: Sequence[int], window: int, skips: Sequence[bool]) -> list[bool]:
+    """For each dashboard of a lineup shown in turn, whether its turn comes only
+    after the lineup's ``window`` (in minutes) has ended. ``minutes`` is how long
+    each stays up. One whose conditions can fail (``skips``) gives its turn to
+    the next, so what follows it may still show."""
+    out: list[bool] = []
+    start = 0
+    for i, length in enumerate(minutes):
+        out.append(start >= window and (out[-1] or not skips[i - 1]))
+        start += length
+    return out
