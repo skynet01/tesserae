@@ -3751,7 +3751,15 @@ def build_view(
     )
     with using_time_cycle(time_cycle):
         views = [build_display(d, clk, dashboards, day, fold) for d in displays]
-        orphans = build_display(orphan, clk, dashboards, day, fold).lineups if unassigned else []
+        # One at a time: with no display, they share none and replace nobody.
+        orphans = [
+            row
+            for lu in unassigned
+            for row in build_display(
+                dataclasses.replace(orphan, lineups=(lu,)), clk, dashboards, day, fold
+            ).lineups
+        ]
+        orphans.sort(key=_lineup_sort_key)
         # A time window can be active without a destination. Never present
         # that projection as a live or queued delivery, including on redraw.
         for row in orphans:
