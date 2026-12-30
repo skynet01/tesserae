@@ -684,6 +684,7 @@ def widget_options(key: str) -> Response:
     return jsonify(
         {
             "key": key,
+            **({"native": plugin.native_faces} if plugin.native_faces else {}),
             "desc": str(plugin.manifest.get("description") or ""),
             "options": opts,
         }
@@ -1318,6 +1319,7 @@ def _native_entry(device: Any) -> dict[str, Any] | None:
         "glass": {"w": w, "h": h},
         "design": {"w": dw, "h": dh},
         "lit": kind == 0,
+        **native_routes.display_capabilities(device),
         "enabled": native_routes.device_enabled(device),
     }
     known = native_routes._hub().firmware(device.id)
@@ -3040,8 +3042,14 @@ def _native_panel(device: Any, asked: Any) -> Any:
 def native_guide() -> Response:
     """The native scene format: nodes, values, sources and actions."""
     from app import native_guide as guide
+    from app import native_widgets
 
-    return jsonify({"guide": guide.GUIDE})
+    return jsonify(
+        {
+            "guide": guide.GUIDE,
+            "native": native_widgets.library(_pr._registry().widgets(), summary=True),
+        }
+    )
 
 
 @bp.get("/native/<device_id>/scene")
@@ -3057,6 +3065,7 @@ def native_scene_get(device_id: str) -> Response:
     return jsonify(
         {
             "scene": native_routes.load_scene(device, panel_id),
+            "capabilities": native_routes.display_capabilities(device),
             "enabled": native_routes.device_enabled(device),
             "firmware": native_routes._hub().firmware(device.id),
             # Every control panel this screen has, and which one it draws.
@@ -3185,7 +3194,9 @@ def native_scene_preview(device_id: str) -> Response:
     problem = native_routes.scene_problem(scene)
     if problem or not isinstance(scene, dict):
         return _err(422, problem or "the scene must be a JSON object")
-    glass = body.get("glass") if body.get("glass") in ("lcd", "ink4", "ink2") else None
+    glass = body.get("glass")
+    if not isinstance(glass, str) or glass not in native_routes._GLASS_KINDS:
+        glass = None
     try:
         page = int(body.get("page") or 0)
     except (TypeError, ValueError):

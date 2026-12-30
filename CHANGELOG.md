@@ -6,7 +6,40 @@ All notable changes to Tesserae are recorded here. Format loosely follows
 
 ## [Unreleased]
 
+- Fixed dotted halos around text and lines on solid backgrounds in PicPak 16-colour Photo mode.
+
+- Preview E1003 control panels in 16 greys. The editor and MCP now follow the reported screen depth, and existing four-grey widget faces work on 16-grey screens.
+
+- The optional daily heartbeat reports yes or no for Tess, the dashboard and panel libraries, native widget faces, query previews, Canvas and lineup features. See the privacy guide for the full list.
+
+- Set a place, range or other public widget settings when adding a native face or editing it later. Switch compatible looks in place and check the last reading in the inspector.
+
+- Create dashboards in the library, return from editors with the same navigation, and see which dashboard a display has fetched. Improved mobile controls, keyboard navigation and lineup setup.
+
 - Lineups that share a display: the higher priority keeps it until it ends, Min hold holds off other lineups too, and the page warns when a dashboard can never show because the lineup ends first, with a link that gives each one a time that fits.
+- **Preview query** can show all the images a widget has loaded, switch between frames and load a new batch, with progress and a cooldown.
+
+## [0.586.0], 2026-12-30
+
+### Native widgets
+
+- Browse can filter widgets by Native face. The badge also appears on installed
+  widgets. If a face needs a newer Tesserae, the detail view explains which
+  version it needs and you can still install the web widget.
+
+- Backyard Birds defaults to Cream. The last bird heard has its own label and
+  native captions can fade out before their replacements appear. Six-ink paper
+  keeps neutral feathers free of coloured speckle.
+
+- Native widgets can offer named looks in the editor and arrange a short list
+  differently with `each.layouts`. A picture can move and resize as its caption fades.
+  Small cut-outs stay near source size and wide profiles can fill a large slot.
+
+- Control panels can add a widget's native card or page from **Add → Native widgets**.
+  The screen draws the scene from a small set of widget readings. A new renderer can
+  place each mark by coordinates or bearing and distance, and turn it to its heading.
+  Faces can include cut-out pictures, tabular figures, paper colours and layouts
+  for larger screens. Items can fade in and out and change places on lit screens.
 
 ## [0.584.0], 2026-12-29
 
@@ -71,7 +104,6 @@ Thank you for building dashboards, reporting bugs and helping new users get thei
 
 ### Added
 
-- Query previews can show a widget's loaded batch, frame selection, reload progress and cooldown.
 - Code elements and widgets can use `data-touch-feedback="none"` on individual tap or swipe targets to skip the temporary colour inversion on protocol v2 displays. The action still runs.
 - In **GTFS Stop Finder**, save feeds and stops with nicknames, directions, routes and walking times. GTFS widgets can share all or selected stops on a feed. Search matches words in any order and shows the agency's stop description. Existing widgets keep their settings ([discussion #806](https://github.com/dmellok/tesserae/discussions/806)).
 - Each **GTFS / GTFS-RT** arrival now has an ISO 8601 `at` timestamp with a UTC offset. Bind `"until": "$.at"` to count down to a live prediction or its scheduled time, including after midnight and across daylight saving changes (#804). Sleeping displays redraw on their next wake or tap.

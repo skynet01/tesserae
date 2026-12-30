@@ -61,6 +61,7 @@ from flask import (
     abort,
     current_app,
     flash,
+    has_app_context,
     jsonify,
     redirect,
     render_template,
@@ -69,7 +70,14 @@ from flask import (
 )
 from werkzeug.wrappers import Response
 
-from app import experiments, native_convert, native_credits, native_kit, native_pictures
+from app import (
+    experiments,
+    native_convert,
+    native_credits,
+    native_kit,
+    native_pictures,
+    native_widgets,
+)
 from app.device_loader import Device, DeviceRegistry
 
 bp_device = Blueprint("native_device", __name__, url_prefix="/api/v1/device")
@@ -239,9 +247,13 @@ class NativeHub:
         with self._lock:
             return device_id in self._streams
 
-    def note_firmware(self, device_id: str, native: bool, store: bool | None) -> None:
+    def note_firmware(
+        self, device_id: str, native: bool, store: bool | None, levels: int | None = None
+    ) -> None:
         with self._lock:
             self._firmware[device_id] = {"native": native, "store": store}
+            if native and type(levels) is int and levels in (2, 4, 16):
+                self._firmware[device_id]["grayscale_levels"] = levels
 
     def firmware(self, device_id: str) -> dict[str, Any] | None:
         """What the device's last heartbeat said of itself, or None before one."""
@@ -601,26 +613,36 @@ def panel_shown(device: Device, panel_id: str) -> bool:
     return device_enabled(device) and active_panel(device) == panel_id
 
 
+def _has_face(scene: dict[str, Any]) -> bool:
+    sources = scene.get("sources")
+    return isinstance(sources, dict) and any(
+        "_nw_" in key
+        and isinstance(src, dict)
+        and isinstance(spec := src.get("picture", src), dict)
+        and bool(spec.get("widget"))
+        for key, src in sources.items()
+    )
+
+
 def usage(settings: Any, instances: list[Any]) -> dict[str, bool]:
-    """What the anonymous daily heartbeat says of native screens, three yes or
-    no facts and nothing of what a page shows: the switch is on, a device is
-    set to draw a native screen, and such a device's page is drawn freely
-    (a page whose root is not the editor's grid)."""
+    """Only yes/no facts about active native screens, never their content."""
     on = bool(experiments.resolve(settings, EXPERIMENT))
-    used = custom = False
+    used = custom = face = False
     for device in instances if on else []:
         try:
             if not device_enabled(device):
                 continue
             used = True
-            pages = load_scene(device).get("pages") or []
+            active = load_scene(device)
+            face = face or _has_face(active)
+            pages = active.get("pages") or []
             if any(
                 isinstance(p, dict) and (p.get("root") or {}).get("type") != "grid" for p in pages
             ):
                 custom = True
         except Exception:
             continue
-    return {"native_on": on, "native": used, "native_custom": custom}
+    return {"native_on": on, "native": used, "native_custom": custom, "native_face": face}
 
 
 def can_draw(device: Device) -> bool:
@@ -638,7 +660,7 @@ def can_draw(device: Device) -> bool:
 def panels_of(device: Device) -> list[dict[str, Any]]:
     """A device's control panels as the Dashboards list shows them: empty when
     no scene was ever saved for it and it is not set to draw one."""
-    long_side, short_side, _kind = _glass(device)
+    long_side, short_side, kind = _glass(device)
     rows = []
     for panel in panels(device):
         scene = load_scene(device, panel["id"])
@@ -655,7 +677,7 @@ def panels_of(device: Device) -> list[dict[str, Any]]:
                     "native_admin.panel_thumb_png",
                     device_id=device.id,
                     panel=panel["id"],
-                    v=scene_mark(device, panel["id"]),
+                    v=f"{kind}-{scene_mark(device, panel['id'])}",
                 ),
                 "w": short_side if upright else long_side,
                 "h": long_side if upright else short_side,
@@ -674,7 +696,12 @@ def note_heartbeat(device_id: str, body: Any) -> None:
     if hub is None or not isinstance(body, dict):
         return
     store = body.get("native_store")
-    hub.note_firmware(device_id, "native" in body, store if isinstance(store, bool) else None)
+    hub.note_firmware(
+        device_id,
+        "native" in body,
+        store if isinstance(store, bool) else None,
+        body.get("native_grayscale_levels"),
+    )
 
 
 def status_native(device: Device) -> bool | None:
@@ -822,7 +849,7 @@ _THUMB_LOCK = threading.Lock()
 
 def _thumb_path(device: Device, panel_id: str) -> Path:
     mark = scene_mark(device, panel_id)
-    return Path(device.data_dir) / _THUMBS_DIR / f"{panel_id}-{mark}.png"
+    return Path(device.data_dir) / _THUMBS_DIR / f"{panel_id}-{_glass(device)[2]}-{mark}.png"
 
 
 def _drop_thumbs(device: Device, panel_id: str, keep: Path | None = None) -> None:
@@ -1349,6 +1376,17 @@ def _source_value(
     return known, value
 
 
+def widget_read(
+    app: Flask, key: str, options: dict[str, Any], every: float
+) -> tuple[Any, str, str | None]:
+    """The picture and the text beside it come from the same reading."""
+    name = f"widget:{key}:{json.dumps(options, sort_keys=True)}"
+    result: tuple[Any, str, str | None] = _hub(app).cached(
+        name, max(30.0, float(every)), lambda: native_pictures.widget_probe(app, key, options)
+    )
+    return result
+
+
 def _read_source(
     app: Flask, mod: Any | None, source: dict[str, Any], states: dict[str, Any] | None = None
 ) -> tuple[bool, Any]:
@@ -1363,10 +1401,9 @@ def _read_source(
         key = str(source.get("widget") or "")
         options = source.get("options") if isinstance(source.get("options"), dict) else {}
         every = max(30.0, float(source.get("every") or 300))
-        name = f"widget:{key}:{json.dumps(options, sort_keys=True)}"
-        data, state, _ = hub.cached(
-            name, every, lambda: native_pictures.widget_probe(app, key, options)
-        )
+        data, state, _ = widget_read(app, key, options or {}, every)
+        if "native_bytes" in source and state != "live":
+            return True, None
         if state == "error":
             return False, None
         return True, native_pictures.widget_value(data, source, zone=native_pictures.app_zone(app))
@@ -1612,6 +1649,18 @@ def picture(
     source = (scene.get("sources") or {}).get(key)
     if not isinstance(source, dict) or "picture" not in source:
         return None
+    # Six-ink boards can ask for raw RGB565 with inks=0. Only the cut-out
+    # needs to know which ground will be printed behind its soft edge.
+    of = source["picture"]
+    if (
+        not jpeg
+        and not inks
+        and isinstance(of, dict)
+        and of.get("widget")
+        and of.get("over")
+        and _glass(device)[2] == 3
+    ):
+        inks = 6
     jpeg = jpeg and inks not in native_pictures.PAPER_INKS
     camera = native_pictures.live_camera(source) if jpeg else None
     if camera and _shown_live(scene.get("pages"), key):
@@ -1879,7 +1928,7 @@ def get_events(device_id: str) -> Response:
 
 def _picture_response(device: Device, key: str) -> Response:
     """`?w=&h=&inks=`: the size the picture is drawn at, and the inks of the
-    glass (4, 2, or 0 for a lit one). The body is the raw pixels; a lit screen
+    glass (16, 4, 2, or 0 for a lit one). The body is the raw pixels; a lit screen
     that asks with `fmt=jpeg` gets a JPEG, said by the content type, and one
     that adds `fit=1` scales a picture up itself and may be sent a smaller one."""
     try:
@@ -1888,7 +1937,7 @@ def _picture_response(device: Device, key: str) -> Response:
     except (KeyError, ValueError):
         return jsonify({"ok": False, "error": "w and h are needed"}), 400  # type: ignore[return-value]
     app_obj: Flask = current_app._get_current_object()  # type: ignore[attr-defined]
-    inks = inks if inks in native_pictures.PAPER_INKS else 0
+    inks = inks if inks in (*native_pictures.PAPER_INKS, 6) else 0
     jpeg = inks == 0 and request.args.get("fmt") == "jpeg"
     try:
         body = picture(
@@ -1959,7 +2008,7 @@ _SIX_INK_GAMUTS = ("waveshare_e6", "spectra_6", "inky_7colour")
 
 def _glass(device: Device) -> tuple[int, int, int]:
     """The preview's glass: width, height, and the renderer's kind of glass
-    (0 lit, 1 four greys, 2 black and white, 3 six-colour paper). A native
+    (0 lit, 1 four greys, 2 black and white, 3 six-colour paper, 4 sixteen greys). A native
     screen lies down, so the longer side is its width."""
     from app.panel import device_panel
 
@@ -1968,15 +2017,23 @@ def _glass(device: Device) -> tuple[int, int, int]:
     w = int(panel.w if panel is not None else block.get("w") or 800)
     h = int(panel.h if panel is not None else block.get("h") or 480)
     gamut = str(block.get("gamut") or getattr(panel, "gamut", "") or "")
-    kind = (
-        1
-        if "gray" in gamut or "grey" in gamut
-        else 2
-        if gamut in ("bw", "mono", "bw_1")
-        else 3
-        if gamut in _SIX_INK_GAMUTS
-        else 0
-    )
+    gamut = gamut.lower().replace("grey", "gray")
+    if gamut in ("bw", "mono", "bw_1", "gray_2"):
+        kind = 2
+    elif "gray" in gamut:
+        kind = 4 if gamut in ("gray_16", "gray16") else 1
+    else:
+        kind = 3 if gamut in _SIX_INK_GAMUTS else 0
+    # A Sticky with a mono-only partial waveform runs the native UI in mono.
+    if (
+        kind in (1, 2, 4)
+        and device.kind_of
+        and has_app_context()
+        and (hub := current_app.config.get("NATIVE_HUB"))
+    ):
+        levels = (hub.firmware(device.id) or {}).get("grayscale_levels")
+        if levels in (2, 4, 16):
+            kind = _GLASS_KINDS[f"ink{levels}"]
     long_side, short_side = max(w, h), min(w, h)
     # Hung a quarter turn round, a lit screen stands up: the page is laid out
     # for the glass as it hangs.
@@ -2086,6 +2143,16 @@ def library() -> str:
     selected = request.args.get("device") or None
     displays = sorted(_instances(), key=lambda d: d.display_name.casefold())
     eligible = [d for d in displays if can_draw(d)]
+    support = {}
+    for display in displays:
+        firmware = _hub().firmware(display.id)
+        support[display.id] = (
+            "Support unknown"
+            if firmware is None
+            else "Supported"
+            if firmware.get("native")
+            else "Firmware update required"
+        )
     groups = []
     for device in displays:
         if selected and device.id != selected:
@@ -2107,6 +2174,7 @@ def library() -> str:
         "control_panels.html",
         groups=groups,
         eligible=eligible,
+        support=support,
         selected=selected,
         selected_name=next((d.display_name for d in displays if d.id == selected), None),
         name_limit=_PANEL_NAME_MAX,
@@ -2383,6 +2451,10 @@ def editor_save(device_id: str) -> Response:
         save_scene(device, doc, panel_id)
         mark = scene_mark(device, panel_id)
         drawing = save_linked(device, doc, panel_id)
+    if _has_face(doc):
+        from app import heartbeat
+
+        heartbeat.used("native_face_saved")
     hub = _hub()
     if active_panel(device) == panel_id:
         hub.publish(device.id, "scene", {})
@@ -2683,6 +2755,31 @@ def editor_image(device_id: str, key: str) -> Response:
     return _picture_response(_instance(device_id), key)
 
 
+def _face_readings(app: Flask, sources: dict[str, Any]) -> dict[str, Any]:
+    """Report the same cached probe as the preview, once per placed face."""
+    readings: dict[str, Any] = {}
+    for key, source in sources.items():
+        part, sep, _ = key.partition("_nw_")
+        if not sep or part in readings or not isinstance(source, dict):
+            continue
+        spec = source.get("picture", source)
+        if (
+            not isinstance(spec, dict)
+            or not spec.get("widget")
+            or not ("native_bytes" in source or "native_every" in spec)
+        ):
+            continue
+        every = spec.get("native_every") if "picture" in source else source.get("every", 300)
+        if not isinstance(every, (int, float)) or not isinstance(spec.get("options", {}), dict):
+            continue
+        try:
+            _, state, reason = widget_read(app, str(spec["widget"]), spec.get("options", {}), every)
+        except Exception:
+            state, reason = "error", "The widget could not be read."
+        readings[part] = {"state": state, "reason": reason}
+    return readings
+
+
 @bp_admin.post("/<device_id>/preview.json")
 def editor_preview(device_id: str) -> Response:
     """The values of a scene that is still being edited: its sources are in
@@ -2696,6 +2793,7 @@ def editor_preview(device_id: str) -> Response:
     resp = jsonify(
         {
             "values": resolve_values(app_obj, device, scene),
+            "readings": _face_readings(app_obj, scene.get("sources") or {}),
             "connected": _hub().connected(device.id),
             "firmware": _hub().firmware(device.id),
             "scene_mark": (mark := scene_mark(device, panel_id)),
@@ -2721,7 +2819,7 @@ def editor_picture(device_id: str) -> Response:
     if not isinstance(source, dict) or "picture" not in source:
         return jsonify({"ok": False, "error": "the source names no picture"}), 400  # type: ignore[return-value]
     app_obj: Flask = current_app._get_current_object()  # type: ignore[attr-defined]
-    inks = inks if inks in native_pictures.PAPER_INKS else 0
+    inks = inks if inks in (*native_pictures.PAPER_INKS, 6) else 0
     made: bytes | None = None
     try:
         word = native_pictures.picture_word(app_obj, source)
@@ -2765,6 +2863,7 @@ def editor_upload(device_id: str) -> Response:
 def editor_tesserae(device_id: str) -> Response:
     """What of Tesserae's own can be shown as a picture: its dashboards, and
     its widgets one at a time."""
+    from app.composer import _app_location_dict
     from app.widget_picker import picker_entries
 
     _instance(device_id)
@@ -2775,7 +2874,14 @@ def editor_tesserae(device_id: str) -> Response:
     ]
     registry = current_app.config.get("PLUGIN_REGISTRY")
     widgets = sorted(registry.widgets(), key=lambda w: w.name.lower()) if registry else []
-    resp = jsonify({"pages": pages, "widgets": picker_entries(widgets)})
+    resp = jsonify(
+        {
+            "pages": pages,
+            "widgets": picker_entries(widgets),
+            "native": native_widgets.library(widgets),
+            "location": _app_location_dict(),
+        }
+    )
     resp.headers["Cache-Control"] = "no-store"
     return resp
 
@@ -2992,7 +3098,50 @@ def editor_entities(device_id: str) -> Response:
 
 # -- a picture of a scene, taken by the server ----------------------------------
 
-_GLASS_KINDS = {"lcd": 0, "ink4": 1, "ink2": 2}
+# Stable IDs shared with tn_glass_t and the editor. Colour targets request RGB565.
+_GLASS_KINDS = {"lcd": 0, "ink4": 1, "ink2": 2, "ink6": 3, "ink16": 4}
+_PICTURE_INKS = (0, 4, 2, 6, 16)
+
+
+def display_capabilities(device: Device) -> dict[str, Any]:
+    """Target capabilities. The separate firmware field records the last heartbeat."""
+    kind = _glass(device)[2]
+    levels = _PICTURE_INKS[kind]
+    caps: dict[str, Any] = {
+        "preview": next(name for name, number in _GLASS_KINDS.items() if number == kind),
+        "drawing_primitives": [
+            "box",
+            "ellipse",
+            "polygon",
+            "line",
+            "arc",
+            "text",
+            "icon",
+            "bar",
+            "key",
+            "button",
+            "toggle",
+            "slider",
+            "image",
+        ],
+        "colour_formats": ["#RGB", "#RRGGBB", "theme alias", "@key", "@key.field"],
+    }
+    if levels in native_pictures.PAPER_INKS:
+        caps.update(
+            grayscale_levels=levels,
+            bits_per_pixel=levels.bit_length() - 1,
+            palette=["#" + f"{i * 255 // (levels - 1):02X}" * 3 for i in range(levels)],
+        )
+    if (device.kind_of or device.id) == "seeed_reterminal_e1003" and levels == 16:
+        caps.update(
+            controller="IT8951",
+            refresh_modes=["GC16 full", "GC16 partial", "quick gray", "A2"],
+            default_refresh="GC16",
+            partial_grayscale_levels=16,
+            refresh_limit="A2 is binary. Fast gray is unverified at 16 levels. Gray edits settle with GC16.",
+        )
+    return caps
+
 
 # The page runs the device's own renderer (the WebAssembly build the editor
 # previews with), gives it the scene, the values and the pictures, lets its
@@ -3014,7 +3163,7 @@ try {
   for (const [k, v] of Object.entries(job.values)) tn._tnw_set(str(k), str(JSON.stringify(v)));
   if (job.page) tn._tnw_show_page(job.page);
   const step = (ms) => { for (let t = 0; t < ms; t += 16) tn._tnw_step(16); };
-  const inks = [0, 4, 2, 0][job.kind];
+  const inks = job.inks;
   for (let round = 0; round < 3; round++) {
     step(400);
     const asks = [];
@@ -3098,7 +3247,7 @@ def render_preview(
 ) -> bytes:
     """A PNG of a scene as the device would draw it: the same renderer, the
     values its sources say now, its pictures. `glass` overrides the device's
-    own ("lcd", "ink4", "ink2").
+    own ("lcd", "ink16", "ink4", "ink2", "ink6").
 
     With `times` (ms after the usual moment, one per frame, more than one)
     the scene is drawn at each, its virtual clock stepped between them, and the
@@ -3127,6 +3276,7 @@ def render_preview(
         "w": w,
         "h": h,
         "kind": kind,
+        "inks": _PICTURE_INKS[kind],
         "page": max(0, int(page)),
         "ready": False,
     }
@@ -3152,7 +3302,7 @@ def render_preview(
         # again (a dashboard shown as a picture is itself a render), and the
         # scene is drawn a second time with them to hand.
         # As the page asks for them (six-colour paper takes full colour).
-        inks = {0: 0, 1: 4, 2: 2}.get(kind, 0)
+        inks = _PICTURE_INKS[kind]
         made: dict[str, bytes] = {}
         sources = scene.get("sources") or {}
         for key, pw, ph in asks[:12]:

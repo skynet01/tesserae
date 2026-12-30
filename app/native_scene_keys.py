@@ -27,8 +27,10 @@ ANY_NODE_KEYS: frozenset[str] = frozenset(
         # what it looks like, and whether it is there
         "font",
         "font_size",
+        "paper",
         "letter_space",
         "color",
+        "text_opa",
         "accent",
         "when",
         "unless",
@@ -126,6 +128,7 @@ NODE_KEYS: dict[str, frozenset[str]] = {
             "snap",
             "toggle",
             "value",
+            "fill_to_opa",
         }
     ),
     "button": frozenset({"action", "icon", "label", "page"}),
@@ -194,7 +197,21 @@ NODE_KEYS: dict[str, frozenset[str]] = {
         }
     ),
     "each": frozenset(
-        {"align", "bind", "cross", "empty", "gap", "item", "layout", "max", "scroll", "snap"}
+        {
+            "align",
+            "bind",
+            "cross",
+            "empty",
+            "gap",
+            "item",
+            "following",
+            "layouts",
+            "layout",
+            "max",
+            "place",
+            "scroll",
+            "snap",
+        }
     ),
     "entry": frozenset({"action", "bind", "hint", "icon", "kind", "max", "size", "title"}),
     "gauge": frozenset({"bind", "icon", "label", "max", "min", "precision", "unit"}),
@@ -222,7 +239,7 @@ NODE_KEYS: dict[str, frozenset[str]] = {
     "icon": frozenset({"icon", "muted", "size"}),
     "image": frozenset(
         # "quality" is the server's: how small a live picture is sent
-        {"bind", "every", "frame", "icon", "label", "live", "open", "quality"}
+        {"bind", "cutout", "every", "frame", "icon", "label", "live", "open", "quality"}
     ),
     "key": frozenset({"action", "bind", "icon", "icon_on", "label", "size"}),
     "light": frozenset(
@@ -240,7 +257,7 @@ NODE_KEYS: dict[str, frozenset[str]] = {
             "step",
         }
     ),
-    "line": frozenset({"color", "points", "rounded", "spin", "width"}),
+    "line": frozenset({"line_opa", "color", "points", "rounded", "spin", "width"}),
     "list": frozenset({"action", "bind", "icon", "label", "max", "scroll", "snap"}),
     "media": frozenset(
         {
@@ -299,6 +316,7 @@ NODE_KEYS: dict[str, frozenset[str]] = {
     ),
     "text": frozenset(
         {
+            "tabular",
             "align",
             "bind",
             "clock_of",
@@ -340,10 +358,30 @@ NODE_KEYS: dict[str, frozenset[str]] = {
     ),
 }
 
+# The same paint keys and states are available on custom touch regions.
+_PAINT = frozenset({"fill", "fill_opa", "border", "border_width", "border_opa", "down"})
+NODE_KEYS["ellipse"] = _PAINT | {"bind", "action", "value", "toggle", "on"}
+NODE_KEYS["button"] |= _PAINT | {"radius", "fill_to", "grad", "fill_to_opa"}
+NODE_KEYS["toggle"] |= {"track_style", "thumb_style"}
+for _kind in ("slider", "bar"):
+    NODE_KEYS[_kind] |= {"track_style", "fill_style"}
+for _kind in ("box", "button", "bar", "toggle", "ellipse"):
+    NODE_KEYS[_kind] |= {"disabled", "disabled_bind", "disabled_style"}
+
 # Keys that name a VALUE KEY (a key of "data" or "sources", or one the scene
 # sets itself), by node type. "*" applies to every type.
 VALUE_KEY_FIELDS: dict[str, tuple[str, ...]] = {
-    "*": ("bind", "caption_bind", "options_bind", "history", "history2", "when", "unless", "while"),
+    "*": (
+        "disabled_bind",
+        "bind",
+        "caption_bind",
+        "options_bind",
+        "history",
+        "history2",
+        "when",
+        "unless",
+        "while",
+    ),
     "bar": ("of", "since", "running", "power_key"),
     "climate": ("target",),
     "light": ("level",),
@@ -370,6 +408,7 @@ DOCUMENT_KEYS: frozenset[str] = frozenset(
         "pages",
         "theme",
         "pixel_type",
+        "glass",
         "icons",
         "palette",
         "palette_bind",

@@ -11,14 +11,16 @@ A tap answers at once. There is no HTML or CSS: you compose from the nodes below
 
 DOCUMENT
   {"scene": 0, "pages": [...], "data": {...}, "sources": {...}, "actions": {...},
-   "orientation": "portrait"?, "look": "soft"|"os7", "theme": "dark"|"light", "palette": {...}?,
+   "orientation": "portrait"?, "look": "soft"|"os7"|"studio", "theme": "dark"|"light", "palette": {...}?,
    "scale": 1, "pad": 16, "icons": "bold"|"regular"}
   "dots": false leaves out the row of page dots and "slide": false makes a page change a cut (no
   slide, no rise): use both for a scene with a tab bar of its own, where a tab is a box with
   "opens": "<page id>". A cut also suits a small lit screen, which draws a slide in a few jerks.
   A page: {"id", "title"?, "root": node, "detail": true?, "background": "<picture key>"?}
   Sizes are design pixels: one is a glass pixel on a glass 480 on its short side.
-  A paper glass draws in four greys or black and white and ignores theme and palette.
+  Check list_devices().native or get_native_scene().capabilities first. grayscale_levels,
+  bits_per_pixel, palette, preview, drawing_primitives, colour_formats and (on E1003) refresh_modes
+  describe the target. Check firmware separately. Older builds may lack new primitives.
   "light", "touch" and "touch_ring" are the server's: what a hand set on the screen's own sheet
   (pulled down from the top edge of a lit glass). Leave them out of a scene you write.
 
@@ -34,6 +36,11 @@ LAYOUT NODES
   align (along the flow): start center end between around evenly. cross: start center end.
 
 PARTS (lay these out yourself inside a card, a row or a col: any layout is a scene change)
+  text   "tabular": true aligns digits. On two and six inks the type prints with solid edges.
+         Free drawing colours include "parchment" (cream, white on paper) and "ink" (brown, black
+         on paper). A node's "paper": {"color": "#FFFFFF"} replaces that colour on every paper glass.
+  image  With "frame": false, "cutout": "black" lifts the matching ground. Use the same "over"
+         on the widget picture source. Also "white" or "parchment". Edges use that ground.
   text   text | bind, style (caption label body strong title number hero), muted, align (left center right)
          A time counted on the glass (firmware with a renderer newer than 63d3638; an older one
          leaves these keys out). The key holds a time: unix seconds (a number or a string of digits)
@@ -93,7 +100,15 @@ FREE DRAWING (a fully custom interface: a cassette player, a hi-fi, a console; n
          "down": {look...} while pressed, "on": {look...} while "bind" is on (or equals "is");
          both take "move": [x, y] so a key travels. Give the box "color" and leave it off the icon
          inside, so the icon follows the box's state.
-  line   points [[x, y], ...], width, color, rounded
+  ellipse  x, y, w, h, fill, border, border_width, fill_opa, border_opa, action, bind, toggle, on, down.
+           Equal sides make a circle. The touch region is the enclosing rectangle.
+  line   points [[x, y], ...], width, color, rounded, line_opa
+  text and icon take color and text_opa. All *_opa values are percentages.
+  button takes fill, border, border_width, radius, color and down. A custom button can be a box.
+  toggle takes track_style and thumb_style, each a box paint with optional "on" paint.
+  slider and bar take track_style and fill_style. A bar without action shows progress.
+  box, ellipse, button, toggle and bar take disabled (boolean) or disabled_bind (a value key)
+  and disabled_style (paint). A disabled touch region does not send its action.
   arc    start, end (degrees, 0 = right, clockwise), width, color, rounded, track; bind + min, max fills it
   In a free box every child takes x, y, w, h: numbers are design pixels, "40%" a share of the box,
   "content" its own size; "anchor" (top-left top top-right left center right bottom-left bottom
@@ -122,8 +137,13 @@ FREE DRAWING (a fully custom interface: a cassette player, a hi-fi, a console; n
   with "grad_at": [x%, y%] and "grad_size"; and "glow": colour (+ glow_size, glow_opa) for light around it.
   The whole cards, parts and pictures below can stand inside a box too. An image node or a page
   "background" shows server-rendered artwork (any HTML/CSS/SVG as a dashboard); lay boxes with actions over it.
-  PAPER prints four inks only: #000000 #555555 #AAAAAA #FFFFFF (two on some). list_devices says which
-  glass a device has. Design a paper page in those four, with no gradients; text smaller than 14 breaks up.
+  GREYSCALE PAPER accepts #RGB, #RRGGBB, @key, @key.field and theme names page, card, card_down,
+  text, muted, line, accent, on_accent. Output rounds the composited luma to 2 levels (ink2),
+  4 (ink4) or 16 (ink16). The first two keep their default high-contrast themes.
+  E1003 (ink16, 4 bits per pixel) honours palette and accent. Solid steps run from #000000 to
+  #FFFFFF in increments of #111111. Default "glass": "clean" uses GC16 for full and partial.
+  "quick" and "quick-only" request fast grey feedback. "quickest" and "quickest-only" request
+  binary A2. Grey changes receive a clean GC16 pass at rest. Prefer clean for accurate tones.
   SIX-COLOUR PAPER (Spectra 6) prints #000000 #FFFFFF #FFFF00 #FF0000 #0000FF #00FF00 solid, and any
   other colour as a fine weave of those (orange is red and yellow). Palette, accent and a node's
   colours hold as on a lit screen; the page is white and text black unless the palette says. Use
@@ -324,6 +344,27 @@ MORE PARTS
             the item node drawn once for every item of the list. Inside it "$" is the item:
             "bind": "$.title", "fill": "@$.color", or "bind": "$" for a list of plain strings.
             An item in a column needs "h", in a row "w".
+            "place" on each stands the items freely by their middles. Give them w and h.
+            {"x": "$.x", "y": "$.y"} in design pixels from top left, or add "percent": true for 0..100.
+            {"bearing": "$.angle", "distance": "$.km", "range": 50} clockwise from north, from the
+            centre to half the shorter side. Numbers may be constants or item paths. Missing or
+            out of bounds: no mark. Add "ease": 400 in place to move by list index on lit glass
+            over 400 ms (max 5000). Paper sets it at once. Older firmware stacks the marks.
+            Add "by": "$.flight" to place for stable unique string or number identities across
+            reorders and count changes. Add "fade": 800 there to fade arrivals and departures for
+            800 ms (up to 5000). New items rise 12 pixels with ease. Paper and first draw are still.
+            With "fade_out_first": true inside place, new entries wait for departing entries
+            to finish fading. Each phase takes fade ms. Retained entries move immediately.
+            Coordinates can also be arrays by slot, e.g. "x": [60,180], "y": 80. On each,
+            "following": [node, ...] gives the second and later places their own designs, each
+            with its own $ paths. Missing slots use item. Bind one picture key per place.
+            On each, "layouts": [{"max": 1, "x": [380], "y": [220]}] changes the positions
+            for a short list. First max covering the count shown wins. Its optional "items"
+            array replaces designs from the first place. Missing slots keep item or following.
+            Give the usual arrangement too for longer lists and older screens.
+            With by and ease, proportional size changes ease about the retained item's centre
+            on lit glass. Separate placed lists let a picture move while its old label fades.
+            On the item: "turn": {"bind": "$.heading", "max": 360, "wrap": true} for its heading.
   A key may be a path into a value anywhere a key is taken: "picked.title", "events.2.text".
   key       "label" puts a word under the icon; "hold": true needs a long press (a garage door)
   The chart card takes kind, history2 and range too.
@@ -367,6 +408,22 @@ WHOLE CARDS (fixed layout, each takes label and icon)
   Icons are Phosphor names from the device's set, e.g. house lightbulb thermometer drop fan lock
   music-notes play pause skip-back skip-forward power sun moon cloud-sun calendar list-checks
   camera garage robot shield-check timer user arrow-up arrow-down plus minus check x.
+
+NATIVE WIDGETS
+  native_scene_guide also returns "native", the installed faces. get_widget_options(key) returns
+  each face's "root" and "sources". Pick a matching glass (lcd, ink2, ink4, ink6, ink16) and minimum
+  [width, height] in design pixels. Unless a look is requested, use the first compatible
+  variant in manifest order (Cream for Backyard Birds), then the largest size that fits.
+  Give root.id a fresh name and replace the face_nw_ prefix
+  with that name plus _nw_ on all its bindings and source keys. Add the sources unchanged.
+  Put a card root into a grid with at and span, or a page root on a new page with pad: 0.
+  An ink16 screen also accepts ink4 faces.
+  "settings" lists the public cell options, their types, choices and required flags.
+  "ask" names optional text options on older faces. Save native_face (the face file) on
+  each source and put the same chosen values under options on every widget source
+  (inside picture on a picture source). Never put a password or token in a scene.
+  Keep native_bytes and rows: they limit what the widget sends. A picture field sends a short
+  word and the picture is fetched separately. A card and a page each need their own prefix.
 
 VALUES
   bind and the other *_bind / title / artist / target / level / history keys name VALUE KEYS.

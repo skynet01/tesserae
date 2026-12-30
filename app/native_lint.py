@@ -201,6 +201,32 @@ class _Lint:
             said = "" if field == "icon" else f"{field}: "
             self.warn(where, f'{said}unknown icon "{name}"{_near(name, self.icons)}')
 
+    def colour(self, where: str, key: str, colour: Any) -> None:
+        if not isinstance(colour, str):
+            return
+        if colour.startswith("#") and not re.fullmatch(
+            r"#[a-fA-F0-9]{3}(?:[a-fA-F0-9]{3})?", colour
+        ):
+            self.warn(where, f'invalid {key} "{colour}", expected #RGB or #RRGGBB')
+        if colour.startswith("@") and not colour.startswith("@$"):
+            self.value(where, key, colour[1:])
+
+    def paint(self, where: str, paint: dict[str, Any]) -> None:
+        for key in _COLOUR_KEYS:
+            self.colour(where, key, paint.get(key))
+        for field in (
+            "on",
+            "down",
+            "disabled_style",
+            "track_style",
+            "thumb_style",
+            "fill_style",
+            "thumb",
+        ):
+            style = paint.get(field)
+            if isinstance(style, dict):
+                self.paint(f"{where} > {field}", style)
+
     def node(self, node: Any, where: str) -> None:
         if not isinstance(node, dict):
             self.warn(where, 'not a node: a node is an object with a "type"')
@@ -250,10 +276,7 @@ class _Lint:
             if isinstance(spec, dict):
                 self.value(where, f"{moving}.bind", spec.get("bind"))
         self.value(where, "from", node.get("from"))
-        for key in _COLOUR_KEYS:
-            colour = node.get(key)
-            if isinstance(colour, str) and colour.startswith("@") and not colour.startswith("@$"):
-                self.value(where, key, colour[1:])
+        self.paint(where, node)
 
         # A clock_of's format: a letter outside the tokens is read as one.
         fmt = node.get("format")
@@ -309,6 +332,39 @@ class _Lint:
             for i, child in enumerate(children):
                 name = child.get("type") if isinstance(child, dict) else None
                 self.node(child, f"{where} > {name or 'node'}[{i}]{_tag(child)}")
+        if kind == "each" and "layouts" in node:
+            layouts = node["layouts"]
+            if not isinstance(layouts, list) or not isinstance(node.get("place"), dict):
+                self.warn(where, "layouts needs a list and place")
+            else:
+                for i, layout in enumerate(layouts):
+                    path = f"{where} > layouts[{i}]"
+                    if (
+                        not isinstance(layout, dict)
+                        or set(layout) - {"max", "x", "y", "items"}
+                        or type(layout.get("max")) is not int
+                        or not 1 <= layout["max"] <= 30
+                    ):
+                        self.warn(path, "expected max (1 to 30), x, y and optional items")
+                        continue
+                    for axis in ("x", "y"):
+                        points = layout.get(axis)
+                        if (
+                            not isinstance(points, list)
+                            or len(points) != layout["max"]
+                            or any(type(v) not in (float, int) for v in points)
+                        ):
+                            self.warn(path, f"{axis} needs one number per place")
+                    slots = layout.get("items", [])
+                    if not isinstance(slots, list) or len(slots) > layout["max"]:
+                        self.warn(path, "items needs a list no longer than max")
+                    else:
+                        for j, slot in enumerate(slots):
+                            self.node(slot, f"{path} > items[{j}]")
+        following = node.get("following")
+        if kind == "each" and isinstance(following, list):
+            for i, extra in enumerate(following):
+                self.node(extra, f"{where} > following[{i}]")
         for inner in ("item", "empty"):
             if isinstance(node.get(inner), dict):
                 self.node(node[inner], f"{where} > {inner}{_tag(node[inner])}")
@@ -320,6 +376,19 @@ class _Lint:
                 self.warn(
                     "document", f'unknown key "{key}": it is ignored{_near(key, DOCUMENT_KEYS)}'
                 )
+        self.colour("document", "accent", s.get("accent"))
+        palette = s.get("palette")
+        if isinstance(palette, dict):
+            for key, colour in palette.items():
+                self.colour("palette", key, colour)
+        if "glass" in s and s["glass"] not in (
+            "clean",
+            "quick",
+            "quick-only",
+            "quickest",
+            "quickest-only",
+        ):
+            self.warn("document", 'unknown "glass" refresh setting, the E1003 will use GC16')
         pages = s.get("pages")
         for i, page in enumerate(pages if isinstance(pages, list) else []):
             if not isinstance(page, dict):

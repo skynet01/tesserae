@@ -10,6 +10,7 @@
 // The renderer is asked for with this script's own version, so a new build of it
 // is not answered from the browser's cache of the old one.
 const version = new URL(import.meta.url).search;
+const facesUI = await import("./native_face.js" + version);
 const { spanOf, fitsGrid, vacancy, arrangeGrid, planSlot, panelLayouts } = await import(
   "./grid.js" + version
 );
@@ -902,7 +903,7 @@ async function makeGlass() {
   miniShot.height = H;
   canvas.dataset.paper = kind === 0 ? "0" : "1";
   $("theme-wrap").hidden = kind !== 0;
-  $("accent-wrap").hidden = (kind !== 0 && kind !== 3) || !doc?.theme_id;
+  $("accent-wrap").hidden = (kind !== 0 && kind !== 3 && kind !== 4) || !doc?.theme_id;
   drawPlay();
   return true;
 }
@@ -912,7 +913,7 @@ async function makeGlass() {
 // every change to the document builds the page again and asks again.
 const pictures = new Map();
 // Six-colour paper (kind 3) is drawn in colour like a lit glass, so its pictures come the same way.
-const INKS = [0, 4, 2, 0];
+const INKS = [0, 4, 2, 6, 16];
 // How long a picture is kept: every change to the document builds the page
 // again and asks again, and a camera being arranged is a still (see `stills`).
 const PICTURE_KEPT_MS = 60000;
@@ -1055,6 +1056,7 @@ function forget(id, parts = ["data", "sources", "actions"]) {
       // contain independent siblings like lamp and lamp_other.
       const suffix = k.slice(id.length);
       if (
+        suffix.startsWith("_nw_") ||
         owns(id + "_more", k) ||
         (part === "actions"
           ? /^\.(tap|set|level|next|previous|pick|tick|k\d+)$/.test(suffix)
@@ -1819,7 +1821,7 @@ function removeSelected() {
 
 // Copy editor-owned bindings under fresh keys. Literal labels, entity IDs and
 // references to shared expert sources must survive even when they resemble IDs.
-function copyPart(original, source = doc) {
+function copyPart(original, source = doc, replacementId = null) {
   const copy = structuredClone(original);
   const visit = (n) => {
     if (n.hold_auto) {
@@ -1828,8 +1830,22 @@ function copyPart(original, source = doc) {
     }
     if (n.id) {
       const from = n.id,
-        id = newId();
+        id = n === copy && replacementId ? replacementId : newId();
       n.id = id;
+      const prefix = from + "_nw_";
+      const fields = Object.keys(source.sources).filter((k) => k.startsWith(prefix));
+      if (fields.length) {
+        for (const key of fields)
+          doc.sources[id + key.slice(from.length)] = structuredClone(source.sources[key]);
+        const rebind = (part) => {
+          for (const [k, v] of Object.entries(part)) {
+            if (typeof v === "string" && (v.startsWith(prefix) || v.startsWith("@" + prefix)))
+              part[k] = v.replace(prefix, id + "_nw_");
+            else if (v && typeof v === "object") rebind(v);
+          }
+        };
+        rebind(n);
+      }
       const renamed = (key) =>
         typeof key === "string" && owns(from, key) && tileSuffixes.has(key.slice(from.length))
           ? id + key.slice(from.length)
@@ -1993,6 +2009,7 @@ function refresh() {
     changed = true;
   }
   if (changed) {
+    readings = {};
     previousSources = structuredClone(sources);
     clearTimeout(valueTimer);
     valueTimer = setTimeout(refreshValues, 100);
@@ -2018,17 +2035,16 @@ function refresh() {
   $("look").value = ["studio", "os7"].includes(doc.look) ? doc.look : "soft";
   $("icons").value = doc.icons === "regular" ? "regular" : "bold";
   // The accent every tile follows: the page's own colour, or the theme's.
-  $("tint-wrap").hidden = kind !== 0;
-  $("tint").value = /^#[0-9a-f]{6}$/i.test(doc.accent ?? "")
-    ? doc.accent
-    : (doc.palette?.accent ??
-      (doc.look === "studio"
-        ? doc.theme === "light"
-          ? "#006650"
-          : "#00de9d"
-        : doc.theme === "light"
-          ? "#e8590c"
-          : "#ffb347"));
+  $("tint-wrap").hidden = kind !== 0 && kind !== 4;
+  const light = doc.theme === "light";
+  const fallback =
+    doc.look === "studio" ? (light ? "#006650" : "#00de9d") : light ? "#e8590c" : "#ffb347";
+  const accent = kind === 4 ? themeColour("accent") : (doc.accent ?? doc.palette?.accent);
+  $("tint").value = /^#[0-9a-f]{3}$/i.test(accent ?? "")
+    ? accent.replace(/[0-9a-f]/gi, "$&$&")
+    : /^#[0-9a-f]{6}$/i.test(accent ?? "")
+      ? accent
+      : fallback;
   $("tint-reset").hidden = !doc.accent;
   {
     // A cadence the list does not have (an agent's, say) is shown as it is.
@@ -2064,7 +2080,7 @@ function refresh() {
   $("theme").value = doc.theme_id ?? (doc.theme === "light" ? "=light" : "=dark");
   if (!$("theme").value) $("theme").value = "=dark";
   $("accent").value = String(doc.theme_accent ?? 1);
-  $("accent-wrap").hidden = (kind !== 0 && kind !== 3) || !doc.theme_id;
+  $("accent-wrap").hidden = (kind !== 0 && kind !== 3 && kind !== 4) || !doc.theme_id;
   drawPages();
   drawSteppers();
   drawOverlay();
@@ -4103,6 +4119,7 @@ const gridPage = (id, title, cols, rows) => ({
 });
 
 const TEMPLATES = [
+  ["native", "Native widget", "A whole page drawn by the screen", "squares-four"],
   ["blank", "Blank page", "An empty grid to fill", "squares-four"],
   [
     "cameras",
@@ -4129,6 +4146,7 @@ async function newPage() {
   );
   if (!which) return;
   const wide = W >= H;
+  if (which === "native") return addNative(true);
   if (which === "blank") return change(() => openNewPage(blankPage()));
   if (which === "free")
     return change(() => openNewPage({ id: "page" + newId(), root: { type: "box", children: [] } }));
@@ -4906,6 +4924,260 @@ async function pickTesserae(title = "A dashboard or widget") {
   ];
   return pick(title, items);
 }
+function matchesGlass(face) {
+  return (
+    (face.glass.includes(["lcd", "ink4", "ink2", "ink6", "ink16"][kind]) ||
+      (kind === 4 && face.glass.includes("ink4"))) &&
+    (!face.pixels || (W >= face.pixels[0] && H >= face.pixels[1]))
+  );
+}
+
+function looksFor(face) {
+  return tesserae.native.filter(
+    (f) =>
+      f.widget === face.widget &&
+      f.kind === face.kind &&
+      f.variant &&
+      matchesGlass(f) &&
+      f.min.every((size, i) => size === face.min[i]) &&
+      JSON.stringify(f.pixels) === JSON.stringify(face.pixels)
+  );
+}
+
+let readings = {};
+let loadingFaces;
+function faceInspector(part) {
+  if (!part?.id || !Object.keys(doc.sources).some((k) => k.startsWith(part.id + "_nw_"))) return [];
+  if (!tesserae) {
+    loadingFaces ??= fetch(urls.tesserae)
+      .then((r) => r.json())
+      .then((result) => {
+        tesserae = result;
+        drawInspector();
+      })
+      .catch(() => {
+        loadingFaces = null;
+        status("Could not read widget settings.");
+      });
+    return [];
+  }
+  const placed = facesUI.placedFace(part, doc.sources, tesserae.native);
+  if (!placed) return [];
+  const { face, values } = placed;
+  if (!face)
+    return [
+      el("p", {
+        className: "ne-hint",
+        textContent: "The original widget face is unavailable. Its drawing has been kept.",
+      }),
+    ];
+  const line = el("p", { className: "ne-reading", role: "status" });
+  line.dataset.reading = part.id;
+  facesUI.report(line, readings[part.id]);
+  const panel = el(
+    "section",
+    { className: "ne-face-panel" },
+    el("h3", {}, face.name === doc.pages[page].title ? "Widget settings" : face.name),
+    line
+  );
+  if (!matchesGlass(face)) {
+    panel.append(
+      el("p", { className: "ne-hint", textContent: "This look does not fit the selected screen." })
+    );
+    return [panel];
+  }
+  const swap = (next) =>
+    change(() => {
+      const keep = {};
+      for (const k of [
+        "at",
+        "span",
+        "x",
+        "y",
+        "w",
+        "h",
+        "anchor",
+        "action",
+        "opens",
+        "hold",
+        "show_if",
+        "hidden",
+        "label",
+      ])
+        if (Object.hasOwn(part, k)) keep[k] = part[k];
+      for (const [key] of placed.fields) delete doc.sources[key];
+      const replacement = copyPart(next.root, facesUI.configure(next, values), part.id);
+      for (const k of Object.keys(part)) delete part[k];
+      Object.assign(part, replacement, keep);
+    });
+  const edit = (name, value) =>
+    change(() => {
+      facesUI.writeSetting(placed, name, value);
+      if (name === "radius_km") facesUI.fitRange(part, face, value);
+    });
+  const form = facesUI.controls(face, values, looksFor(face), swap, edit);
+  if (form.childElementCount) panel.append(form);
+  return [panel];
+}
+
+function setupFace(face) {
+  const looks = looksFor(face);
+  if (!face.settings.length && looks.length < 2) return { face, values: {} };
+  const dialog = $("face-dialog"),
+    form = dialog.querySelector("form"),
+    line = $("face-reading");
+  const values = {};
+  const fixed = Object.values(face.sources)[0];
+  for (const option of face.settings) {
+    const fallback =
+      option.type === "location_search" ? (tesserae.location ?? option.default) : option.default;
+    const value = (fixed?.picture ?? fixed)?.options?.[option.name] ?? fallback;
+    if (value != null && value !== "") values[option.name] = value;
+  }
+  let timer,
+    seq = 0;
+  function check() {
+    clearTimeout(timer);
+    const turn = ++seq;
+    if (!form.matches(":valid")) {
+      line.dataset.state = "waiting";
+      line.textContent = "Complete the required settings to check for a reading.";
+      return;
+    }
+    facesUI.report(line);
+    timer = setTimeout(async () => {
+      try {
+        const response = await fetch(urls.preview, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ sources: facesUI.configure(face, values).sources }),
+        });
+        const result = await response.json();
+        if (seq === turn) facesUI.report(line, result.readings?.face ?? { state: "error" });
+      } catch {
+        if (seq === turn)
+          facesUI.report(line, { state: "error", reason: "Could not check for a reading." });
+      }
+    }, 350);
+  }
+  $("face-title").textContent = face.name;
+  $("face-submit").textContent = face.kind === "page" ? "Add page" : "Add card";
+  const fields = facesUI.controls(
+    face,
+    values,
+    looks,
+    (next) => {
+      face = next;
+      check();
+    },
+    (name, v) => {
+      if (v === undefined) delete values[name];
+      else values[name] = v;
+      check();
+    }
+  );
+  $("face-fields").replaceChildren(fields);
+  form.oninput = (event) => {
+    // Do not probe the previous address while a new one is being typed.
+    if (event.target.matches('input[type="text"],textarea,input[type="number"]')) {
+      clearTimeout(timer);
+      seq++;
+      line.dataset.state = "waiting";
+      line.textContent = event.target.hasAttribute("data-location-display")
+        ? "Choose a result or press Enter after typing coordinates."
+        : "Finish editing to check for a reading.";
+    }
+  };
+  $("face-cancel").onclick = () => dialog.close("cancel");
+  form.onsubmit = (e) => {
+    e.preventDefault();
+    // Enter can submit a text field before it loses focus.
+    const active = document.activeElement;
+    if (form.contains(active) && active.matches("input, textarea")) active.blur();
+    if (form.reportValidity()) dialog.close("add");
+  };
+  dialog.returnValue = "";
+  dialog.showModal();
+  fields.querySelector("input,select,textarea")?.focus();
+  check();
+  return new Promise((resolve) => {
+    dialog.onclose = () => {
+      clearTimeout(timer);
+      seq++;
+      $("face-fields").replaceChildren();
+      form.oninput = null;
+      form.onsubmit = null;
+      dialog.onclose = null;
+      resolve(dialog.returnValue === "add" ? { face, values } : null);
+    };
+  });
+}
+
+// A face is a normal box once placed. Pick the largest page that fits,
+// or the smallest vacant rectangle that can hold a card without clipping.
+async function addNative(pagesOnly = false) {
+  let faces;
+  try {
+    const response = await fetch(urls.tesserae, { credentials: "same-origin" });
+    tesserae = await response.json();
+    faces = tesserae.native;
+  } catch {
+    return status("Could not list native widgets.");
+  }
+  const choices = new Map();
+  const g = grid(),
+    room = rect(-1);
+  for (const face of faces ?? []) {
+    if (!matchesGlass(face)) continue;
+    const [w, h] = face.min;
+    const whole = face.kind === "page";
+    let at, span;
+    if (whole) {
+      if (w > designPx(W) || h > designPx(H) - (doc.dots === false ? 0 : 18)) continue;
+    } else {
+      if (pagesOnly || !room || !g) continue;
+      const gap = g.gap ?? 14;
+      span = [
+        Math.ceil(((w + gap) * g.cols) / (designPx(room.w) + gap)),
+        Math.ceil(((h + gap) * g.rows) / (designPx(room.h) + gap)),
+      ];
+      at = firstFree(...span);
+      if (!at) continue;
+    }
+    const key = [face.widget, face.kind, face.variant].join("/");
+    const area = face.pixels ? 1e8 + face.pixels[0] * face.pixels[1] : w * h;
+    if ((choices.get(key)?.area ?? 0) >= area) continue;
+    choices.set(key, {
+      area,
+      label: face.variant ? face.name + " · " + face.variant : face.name,
+      icon: whole ? "rectangle" : "squares-four",
+      sub: whole ? "New page" : "Card · " + span.join(" × ") + " cells",
+      search: [face.name, face.kind, face.variant].join(" ").toLowerCase(),
+      value: { face, at, span },
+    });
+  }
+  if (!choices.size) return status("No installed native widgets fit this glass and layout.");
+  const picked = await pick("Native widgets", [...choices.values()]);
+  if (!picked) return;
+  const { at, span } = picked;
+  const configured = await setupFace(picked.face);
+  if (!configured) return;
+  const { face, values } = configured;
+  change(() => {
+    const part = copyPart(face.root, facesUI.configure(face, values));
+    facesUI.fitRange(part, face, values.radius_km);
+    if (face.kind === "page") {
+      openNewPage({ id: freshPageId("page" + part.id), title: face.name, pad: 0, root: part });
+    } else {
+      g.children.push({ ...part, at, span });
+      sel = g.children.length - 1;
+      deep = null;
+    }
+  });
+  showLeftTab("layers");
+}
+$("native-add").onclick = () => addNative();
+
 // A widget's own data, as a value: choose the widget, then one of the paths
 // into what it fetches. Returns { widget, name, field, type, sub } or null.
 async function pickWidgetField() {
@@ -5282,6 +5554,7 @@ function drawInspector() {
           onclick: () =>
             change(() => {
               for (const p of doc.pages.splice(page, 1)) {
+                if (p.root?.id) forget(p.root.id);
                 for (const n of p.root?.children ?? []) if (n.id) forget(n.id);
                 delete doc.sources["bg_" + p.id];
                 for (const q of doc.pages)
@@ -5308,7 +5581,7 @@ function drawInspector() {
           )
         )
       );
-    const made = grouped(parts, "Page");
+    const made = [...faceInspector(here.root), ...grouped(parts, "Page")];
     if (isFree(rootNode()))
       made.push(ex(sec("inside", "Add to this page", freeAdders([]).slice(1))));
     box.replaceChildren(...made);
@@ -5367,6 +5640,13 @@ function drawInspector() {
     sections.push(crumbs);
   }
   if (inStack) sections.push(stackSection(host));
+  // A tap on text or artwork inside a face still selects its settings.
+  const owner = deep
+    ? [...deep.map((_, i) => nodeAt(deep.slice(0, i + 1))).reverse(), rootNode()].find(
+        (n) => n?.id && Object.keys(doc.sources).some((k) => k.startsWith(n.id + "_nw_"))
+      )
+    : node;
+  sections.push(...faceInspector(owner));
   sections.push(...partWarnings(deep ?? (inStack ? [sel, peekOf(host)] : [sel])));
 
   const numberInput = (prop, fallback) =>
@@ -5757,7 +6037,8 @@ function drawInspector() {
       continue;
     look.push(control(f));
   }
-  if (tile && (kind === 0 || kind === 3) && node.type !== "image") look.push(accentField(node));
+  if (tile && (kind === 0 || kind === 3 || kind === 4) && node.type !== "image")
+    look.push(accentField(node));
   if (look.length) sections.push(plain(sec("look", "Looks", look)));
   sections.push(whenSection(node));
 
@@ -6540,15 +6821,24 @@ function graphRows(node) {
 // A glass has no see-through, so an uploaded picture is painted on the colour it
 // stands on: the page's, or a card's when it is in one. That colour is worked
 // out again whenever the page changes, so a logo follows a change of theme.
-const themeColour = (name) =>
-  doc.palette?.[name] ??
-  (name === "accent" ? doc.accent : undefined) ??
-  {
-    page: ["#0C0D0F", "#EFEFE7"],
-    card: ["#191B1F", "#FFFFFF"],
-    text: ["#F4F5F6", "#17181A"],
-    accent: ["#FFB24A", "#E4572E"],
-  }[name][doc.theme === "light" ? 1 : 0];
+function themeColour(name) {
+  const accent = name === "accent" ? doc.accent : undefined;
+  const palette = doc.palette?.[name];
+  if (kind === 4) {
+    const paper = name === "page" || name === "card";
+    return accent ?? palette ?? (paper ? "#FFFFFF" : "#000000");
+  }
+  return (
+    palette ??
+    accent ??
+    {
+      page: ["#0C0D0F", "#EFEFE7"],
+      card: ["#191B1F", "#FFFFFF"],
+      text: ["#F4F5F6", "#17181A"],
+      accent: ["#FFB24A", "#E4572E"],
+    }[name][doc.theme === "light" ? 1 : 0]
+  );
+}
 function fixGrounds() {
   const walk = (n) => {
     const of = doc.sources[n?.bind]?.picture;
@@ -7634,6 +7924,9 @@ async function refreshValues() {
     lastPreview = seq;
     if (await followSaved(got)) return refreshValues();
     if (seq < lastPreview || body !== JSON.stringify({ sources: doc.sources ?? {} })) return;
+    readings = got.readings ?? {};
+    for (const line of $("inspector").querySelectorAll("[data-reading]"))
+      facesUI.report(line, readings[line.dataset.reading]);
     const before = JSON.stringify([...shown]);
     let lockChanged = false;
     for (const [key, value] of Object.entries(got.values ?? {})) {
@@ -7679,7 +7972,10 @@ async function refreshValues() {
     notice.hidden = !message;
     notice.textContent = message;
   } catch {
-    /* the next round tries again */
+    if (seq === previewSeq && body === JSON.stringify({ sources: doc.sources ?? {} })) {
+      for (const line of $("inspector").querySelectorAll("[data-reading]"))
+        facesUI.report(line, { state: "error", reason: "Could not check for a reading." });
+    }
   }
 }
 
